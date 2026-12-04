@@ -1,22 +1,38 @@
-# This workflow will build a Swift project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-swift
-
-name: Swift
+name: Build & Test Floats (macOS)
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ main ]
 
 jobs:
-  build:
-
+  build-and-test:
     runs-on: macos-latest
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: swift build -v
-    - name: Run tests
-      run: swift test -v
+      - uses: actions/checkout@v4
+
+      - name: Build Floats (Release, arm64)
+        run: |
+          xcodebuild \
+            -project Floats.xcodeproj \
+            -scheme Floats \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Compile and run NoteStoreStressTests
+        run: |
+          SDK="$(xcrun --show-sdk-path)"
+          swiftc -parse-as-library -target arm64-apple-macos13.0 -sdk "$SDK" \
+            -O -framework AppKit -framework SwiftUI -framework PDFKit -framework UniformTypeIdentifiers -framework Combine \
+            Floats/AppDelegate.swift \
+            Floats/FloatNotesModel.swift \
+            Floats/FloatNoteViews.swift \
+            Floats/FloatsSettingsView.swift \
+            Floats/NotesManagerView.swift \
+            Tests/NoteStoreStressTests.swift \
+            -o /tmp/Floats_tests_bin
+          /tmp/Floats_tests_bin

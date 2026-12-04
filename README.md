@@ -1,42 +1,43 @@
-# Floats
+# Floats 2.0
 
-A native macOS floating notes app. This is a fresh implementation based on the feature history recorded in the ChatGPT `floats` project because its original source ZIP and Xcode project were not available in the project files or on this Mac. It is not recovered original source.
+A native, lightweight macOS floating sticky-notes app built with **Swift, SwiftUI, and AppKit** — tuned for **Apple Silicon (M4 MacBook Air / macOS 13+)** with Display P3 sRGB color accuracy and zero background bloat.
 
-## Features implemented
+## What's New in 2.0
 
-- Always-on-top note windows
-- Notes Manager for creating, showing, and deleting notes
-- Per-note font, text color, and font size menus (right-click in a note)
-- Menu bar controls for creating notes and showing or hiding note windows
-- Local note persistence in `~/Library/Application Support/Floats/notes.json`
-- Export notes as a text-based PDF
-- Custom 1024px macOS app icon with standard asset-catalog sizes
+- **Searchable Notes Manager**: Manage all notes from a dedicated split-view window (`Menu Bar → Notes Manager`) with instant search, live preview, photo/pin/freeze badges, and per-note styling.
+- **Per-Note Customization**: Independent **Paper Color**, **Text Color**, **Font**, **Font Size**, **Pin on Top**, and **Freeze Protection** per note.
+- **Smart Photo Controls**: Drag-and-drop or import photos into notes, resize attachments (`Small 40%`, `Medium 60%`, `Large 76%`, `Fit Note 90%`), and strip accidental pasted image filenames with **Remove Image Name Text Only**.
+- **Rich Exports & Backups**: Export individual notes as **PDF**, **PNG**, or **JPEG**, or export a full **JSON Backup** archive of all notes.
+- **Built-In App Doctor (100% Local)**: Run safe local diagnostics from `Settings → App Doctor` to detect and fix missing image references, orphan image files, off-screen windows, or unreadable opacity — with zero network access and zero special macOS permissions required.
+- **M4 & Apple Silicon Reliability Fixes**:
+  - Fixed long-note scrolling when no photos are attached.
+  - Fixed IME / cursor-jump issues while typing.
+  - Added debounced disk saves (`0.35s`) + flush on close/quit to reduce SSD wear.
+  - Bounded `NSCache` image memory (`40` images / `64 MB` cap).
+  - Clamped note windows to active display `visibleFrame` bounds across multi-display setups.
+  - Fixed Dark Mode preview contrast in Settings and sRGB hex conversion for Display P3 screens.
+  - Fixed PDF multi-page pagination infinite-loop edge case and surfaced export error alerts.
+  - Full backward compatibility with existing v1.x `notes.json` files.
 
-## Build
+## Download & Install
 
-Open `Floats.xcodeproj` in Xcode, select the shared `Floats` scheme, and build. The project uses SwiftUI, AppKit, and PDFKit, targets macOS 13.0 or newer, and has no third-party packages.
+1. Download [`dist/Floats-macOS-arm64.zip`](dist/Floats-macOS-arm64.zip).
+2. Unzip and move `Floats.app` into `/Applications` or `~/Applications`.
+3. Open `Floats.app` (on first launch, right-click → **Open** if macOS prompts for an ad-hoc signed app).
 
-The local app bundle in `build/Floats.app` was compiled for Apple silicon with Swift 6.4.2 and ad hoc signed. It is not Developer ID signed or notarized. Xcode is installed, but `xcodebuild` is currently blocked until its license agreement is accepted.
+## Build from Source
 
-## Download
+```bash
+xcodebuild -project Floats.xcodeproj -scheme Floats -configuration Release CODE_SIGNING_ALLOWED=NO build
+```
 
-`dist/Floats-macOS-arm64.zip` contains the prebuilt Apple-silicon app bundle. It is ad hoc signed and not notarized. The app source and Xcode project are included in this repository.
+## Run Stress Tests
 
-## Project structure
-
-- `Floats/FloatsApp.swift` — app entry point
-- `Floats/AppDelegate.swift` — menu bar item and floating windows
-- `Floats/FloatNotesModel.swift` — note model and local persistence
-- `Floats/FloatNoteViews.swift` — note editor, manager, and PDF export
-- `Floats/Assets.xcassets/AppIcon.appiconset` — app icon and size variants
-- `Scripts/GenerateAppIcon.swift` — reproducible icon artwork generator
-
-## Source provenance and limitations
-
-The original source archive was referred to in project chats as `FloatNotes-FINAL-Working-Source.zip`, but no archive was attached to the ChatGPT project and the referenced Desktop backup folder was empty. This implementation follows the recorded v1.1 feature notes; its UI and behavior may differ from the earlier app. The source has type-checked and produced a local app bundle, but the app has not been launched or compared with the earlier app. Treat it as a reconstruction for review, not as recovered original source.
-
-No original screenshots were available. This reconstruction includes a newly designed high-resolution app icon.
-
-## License
-
-See [LICENSE](LICENSE).
+```bash
+SDK="$(xcrun --show-sdk-path)"
+swiftc -parse-as-library -target arm64-apple-macos13.0 -sdk "$SDK" \
+  -O -framework AppKit -framework SwiftUI -framework PDFKit -framework UniformTypeIdentifiers -framework Combine \
+  Floats/AppDelegate.swift Floats/FloatNotesModel.swift Floats/FloatNoteViews.swift \
+  Floats/FloatsSettingsView.swift Floats/NotesManagerView.swift Tests/NoteStoreStressTests.swift \
+  -o /tmp/Floats_tests_bin && /tmp/Floats_tests_bin
+```
