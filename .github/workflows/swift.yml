@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build-and-test:
+  build-and-test-macos:
     runs-on: macos-latest
 
     steps:
@@ -40,32 +40,50 @@ jobs:
             -o /tmp/Floats_tests_bin
           /tmp/Floats_tests_bin
 
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile Floats.exe (Windows x64)
+        shell: bash
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows \
+            -static -static-libgcc -static-libstdc++ \
+            Windows/FloatsWin.cpp \
+            -o Floats.exe \
+            -lgdiplus -ldwmapi -lcomdlg32 -lshell32 -lole32 -ladvapi32 -luuid
+          ls -lh Floats.exe
+
   publish-release:
-    needs: build-and-test
+    needs: [ build-and-test-macos, build-windows ]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create or update v2.1 GitHub Release
+      - name: Create or update v2.1 GitHub Release (macOS + Windows)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTES="## Floats 2.1 (Apple Silicon arm64)
+          NOTES="## Floats 2.1 (macOS Apple Silicon + Windows 10/11 x64)
 
-          - **Clean Rounded Note Windows**: Full-bleed continuous corners with customizable Window Shape in Settings and adaptive Dark Mode contrast.
-          - **Minimal Menu Bar**: Live open-window count badge and active/background window selector.
-          - **Complete Right-Click Menu & Drag-and-Drop**: Insert images from Finder/Photos/clipboard, checklists, styling, pin, collapse, freeze, duplicate, export (PDF/PNG/JPEG), and 30-day Trash.
-          - **Frosted-Glass Settings & Notes Manager**: Live note preview, color/#tag filters, Launch at Login, global shortcuts (\`⌘⇧N\` / \`⌘⇧F\`), JSON Backup & Restore, and local-only App Doctor.
+          - **Clean Rounded Note Windows**: Full-bleed continuous corners with customizable Window Shape (macOS) and native Windows 11 DWM rounded cards.
+          - **Minimal Menu Bar / System Tray**: Live open-window count and active/background window selector.
+          - **Complete Right-Click Menu & Drag-and-Drop**: Insert images, clickable checklists, styling, pin, collapse, freeze, duplicate, export, and Launch at Login.
+          - **100% Local & Lightweight**: Native Swift/AppKit on macOS and standalone Win32/GDI+ \`Floats.exe\` on Windows — zero accounts or extra runtimes.
 
-          **Install:** Unzip \`Floats-macOS-arm64.zip\`, move \`Floats.app\` into \`/Applications\` or \`~/Applications\`, and open it."
+          **Downloads:**
+          - **macOS (Apple Silicon):** \`Floats-macOS-arm64.zip\`
+          - **Windows 10/11 (64-bit):** \`Floats-2.1-Windows-x64.zip\`"
 
           if gh release view v2.1 >/dev/null 2>&1; then
             gh release edit v2.1 --title "Floats 2.1" --notes "$NOTES"
-            gh release upload v2.1 dist/Floats-macOS-arm64.zip --clobber
+            gh release upload v2.1 dist/Floats-macOS-arm64.zip dist/Floats-2.1-Windows-x64.zip --clobber
           else
-            gh release create v2.1 dist/Floats-macOS-arm64.zip \
+            gh release create v2.1 dist/Floats-macOS-arm64.zip dist/Floats-2.1-Windows-x64.zip \
               --title "Floats 2.1" \
               --notes "$NOTES"
           fi

@@ -1,23 +1,16 @@
 # Floats 2.1
 
-A minimal, native macOS floating sticky-notes app built with **Swift, SwiftUI, and AppKit** for Apple Silicon (`arm64`, macOS 13+). 100% local — no accounts, no network access, no Accessibility permissions.
+A minimal, native floating sticky-notes app for **macOS (Apple Silicon `arm64`)** and **Windows 10/11 (`x64`)**. 100% local — no accounts, no network access, no special permissions.
 
 ## Highlights
 
-- **Pure Floating Paper**: Seamless rounded note windows with customizable corner radius (`Sharp` to `Rounded`), translucent macOS glass, adaptive Dark Mode contrast, and zero toolbar clutter.
-- **Right-Click Everything**: Right-click anywhere inside a note for **Insert Image…**, **Paste Image**, **Insert Checklist Item**, **Style & Paper**, **Pin**, **Collapse**, **Freeze**, **Duplicate**, **Export (PDF / PNG / JPEG)**, and **Move to Trash**.
-- **Drag-and-Drop Images & Checklists**: Drop photos from Finder, Photos, or browsers directly onto notes, click `☐` / `- [ ]` to toggle tasks, and click links inline.
-- **Minimal Menu Bar & Live Counter**: Shows your open window count right in the menu bar, lets you select active or background windows, and controls any note in one click.
-- **Frosted-Glass Notes Manager & Settings**: Search notes or `#tags`, filter by paper color, recover deleted notes from a 30-day Trash, toggle **Launch at Login**, use global shortcuts (`⌘⇧N` New Note · `⌘⇧F` Notes Manager), and run local-only **App Doctor** health checks with JSON Backup & Restore.
+- **Pure Floating Paper**: Seamless rounded note windows, translucent glass, adaptive contrast, and zero toolbar clutter.
+- **Right-Click Everything**: Insert images, toggle `☐` checklists, customize paper/ink/font/size, pin on top, collapse to title bar, freeze, duplicate, export, or delete.
+- **Drag-and-Drop Images**: Drop photos directly from Finder (macOS) or File Explorer (Windows) onto any note.
+- **Minimal Menu Bar / System Tray**: Live open-window count, active & background window selector, global quick-capture shortcut (`⌘⇧N` on macOS · `Ctrl+Shift+N` on Windows), and native **Launch at Login**.
+- **Local Backups & Health**: Automatic local storage, JSON Backup & Restore, 30-day Trash & frosted-glass Notes Manager + App Doctor (macOS).
 
-## Install
+## Download
 
-1. Download **`Floats-macOS-arm64.zip`** from the [latest Release](../../releases/latest) (or [`dist/Floats-macOS-arm64.zip`](dist/Floats-macOS-arm64.zip)).
-2. Unzip and move `Floats.app` to `/Applications` or `~/Applications`.
-3. Open `Floats.app` (on first launch, right-click → **Open** if macOS prompts for an ad-hoc signed app).
-
-## Build from Source
-
-```bash
-xcodebuild -project Floats.xcodeproj -scheme Floats -configuration Release CODE_SIGNING_ALLOWED=NO build
-```
+- **macOS (Apple Silicon, macOS 13+)**: Download **`Floats-macOS-arm64.zip`** from the [latest Release](../../releases/latest) (or [`dist/Floats-macOS-arm64.zip`](dist/Floats-macOS-arm64.zip)), unzip, and move `Floats.app` into `/Applications` or `~/Applications`.
+- **Windows 10 / 11 (64-bit)**: Download **`Floats-2.1-Windows-x64.zip`** from the [latest Release](../../releases/latest) (or [`dist/Floats-2.1-Windows-x64.zip`](dist/Floats-2.1-Windows-x64.zip)), unzip, and double-click `Floats.exe` (standalone, no runtime install required).
