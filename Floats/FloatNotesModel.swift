@@ -569,10 +569,23 @@ final class NoteStore: ObservableObject {
         hasUnsavedChanges = true
         pendingSaveWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.saveAsync()
+            self?.saveBackground()
         }
         pendingSaveWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    private func saveBackground() {
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+        hasUnsavedChanges = false
+        let snapshot = notes
+        let dest = fileURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: dest, options: .atomic)
+            }
+        }
     }
 
     private func saveAsync() {
@@ -581,7 +594,7 @@ final class NoteStore: ObservableObject {
         hasUnsavedChanges = false
         let snapshot = notes
         let dest = fileURL
-        ioQueue.async {
+        ioQueue.sync {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: dest, options: .atomic)
             }
