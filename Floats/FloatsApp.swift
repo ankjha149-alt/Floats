@@ -6,10 +6,27 @@ struct FloatsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("Floats", systemImage: "note.text") {
+        MenuBarExtra {
             FloatsMenu(appDelegate: appDelegate, store: appDelegate.store)
+        } label: {
+            MenuBarIconLabel(appDelegate: appDelegate)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MenuBarIconLabel: View {
+    @ObservedObject var appDelegate: AppDelegate
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "note.text")
+            if appDelegate.openNoteWindowCount > 0 {
+                Text("\(appDelegate.openNoteWindowCount)")
+                    .monospacedDigit()
+            }
+        }
+        .accessibilityLabel("Floats, \(appDelegate.openNoteWindowCount) open note window\(appDelegate.openNoteWindowCount == 1 ? "" : "s")")
     }
 }
 
@@ -17,77 +34,247 @@ private struct FloatsMenu: View {
     @ObservedObject var appDelegate: AppDelegate
     @ObservedObject var store: NoteStore
 
-    private var activeNote: FloatNote? {
+    private var selectedNote: FloatNote? {
         appDelegate.activeNote
     }
 
+    private var sortedNotes: [FloatNote] {
+        store.notes.sorted { a, b in
+            let aOpen = appDelegate.openWindowIDs.contains(a.id)
+            let bOpen = appDelegate.openWindowIDs.contains(b.id)
+            if aOpen != bOpen { return aOpen }
+            return a.updatedAt > b.updatedAt
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
+        VStack(alignment: .leading, spacing: 10) {
+            // Minimal Header
+            HStack(spacing: 8) {
                 Text("Floats")
                     .font(.headline)
+                Text("\(appDelegate.openNoteWindowCount) open")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
                 Spacer()
-                Button("New Note", systemImage: "plus", action: appDelegate.newNote)
-                    .buttonStyle(.borderedProminent)
+                Button(action: appDelegate.newNote) {
+                    Label("New", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .help("New Note (⌘⇧N)")
             }
 
-            HStack(spacing: 8) {
-                Button("Show All", systemImage: "eye", action: appDelegate.showAllNotes)
-                    .frame(maxWidth: .infinity)
-                Button("Hide All", systemImage: "eye.slash", action: appDelegate.hideAllNotes)
-                    .frame(maxWidth: .infinity)
+            // Active & Background Windows Selector
+            if !sortedNotes.isEmpty {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 3) {
+                        ForEach(sortedNotes) { note in
+                            windowRow(for: note)
+                        }
+                    }
+                }
+                .frame(maxHeight: 184)
+            } else {
+                Text("No notes yet — click + New to start.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
             }
 
-            Button("Notes Manager…", systemImage: "sidebar.left", action: appDelegate.showManagerWindow)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            // Compact Action Bar for Selected Note
+            if let note = selectedNote {
+                Divider()
+                HStack(spacing: 4) {
+                    iconAction(
+                        systemName: appDelegate.openWindowIDs.contains(note.id) ? "eye.slash" : "eye",
+                        help: appDelegate.openWindowIDs.contains(note.id) ? "Send to Background" : "Bring to Front"
+                    ) {
+                        if appDelegate.openWindowIDs.contains(note.id) {
+                            appDelegate.hideNote(note.id)
+                        } else {
+                            appDelegate.showNote(note.id)
+                        }
+                    }
+
+                    iconAction(
+                        systemName: note.isPinned ? "pin.fill" : "pin",
+                        tint: note.isPinned ? .orange : nil,
+                        disabled: note.isFrozen,
+                        help: note.isPinned ? "Unpin Note" : "Pin on Top"
+                    ) {
+                        appDelegate.togglePin(for: note.id)
+                    }
+
+                    iconAction(
+                        systemName: note.isCollapsed ? "chevron.down" : "chevron.up",
+                        disabled: note.isFrozen,
+                        help: note.isCollapsed ? "Expand Note" : "Collapse Note"
+                    ) {
+                        appDelegate.toggleCollapse(id: note.id)
+                    }
+
+                    iconAction(
+                        systemName: note.isFrozen ? "snowflake" : "lock.open",
+                        tint: note.isFrozen ? .cyan : nil,
+                        help: note.isFrozen ? "Unfreeze Note" : "Freeze Note"
+                    ) {
+                        appDelegate.toggleFreeze(for: note.id)
+                    }
+
+                    iconAction(
+                        systemName: "photo.badge.plus",
+                        disabled: note.isFrozen,
+                        help: "Insert Image…"
+                    ) {
+                        appDelegate.addPhoto(to: note.id)
+                    }
+
+                    iconAction(
+                        systemName: "square.and.arrow.up",
+                        help: "Export Note…"
+                    ) {
+                        appDelegate.exportNote(id: note.id)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    iconAction(
+                        systemName: "trash",
+                        tint: .red.opacity(0.85),
+                        disabled: note.isFrozen,
+                        help: note.isFrozen ? "Unfreeze before deleting" : "Move to Trash"
+                    ) {
+                        appDelegate.moveNoteToTrash(note.id)
+                    }
+                }
+            }
 
             Divider()
 
-            if let activeNote {
-                Text("Active: \(activeNote.title)")
-                    .font(.caption.weight(.semibold))
+            // Minimal Footer Bar
+            HStack(spacing: 6) {
+                Button(action: appDelegate.openNoteWindowCount > 0 ? appDelegate.hideAllNotes : appDelegate.showAllNotes) {
+                    Label(appDelegate.openNoteWindowCount > 0 ? "Hide All" : "Show All",
+                          systemImage: appDelegate.openNoteWindowCount > 0 ? "eye.slash" : "eye")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button(action: appDelegate.showManagerWindow) {
+                    Image(systemName: "sidebar.left")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Notes Manager (⌘⇧F)")
+
+                Button(action: appDelegate.showSettingsWindow) {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Settings & App Doctor")
+
+                Button(action: appDelegate.quitApp) {
+                    Image(systemName: "power")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Quit Floats")
+            }
+        }
+        .padding(12)
+        .frame(width: 288)
+    }
+
+    private func windowRow(for note: FloatNote) -> some View {
+        let isOpen = appDelegate.openWindowIDs.contains(note.id)
+        let isSelected = (selectedNote?.id == note.id)
+
+        return HStack(spacing: 8) {
+            // Color swatch + active/background status dot
+            ZStack(alignment: .bottomTrailing) {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color(hex: note.backgroundHex ?? "#FFF4D6"))
+                    .frame(width: 16, height: 16)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .stroke(Color.primary.opacity(0.18), lineWidth: 0.75)
+                    )
+                Circle()
+                    .fill(isOpen ? Color.green : Color.secondary.opacity(0.45))
+                    .frame(width: 6, height: 6)
+                    .offset(x: 2, y: 2)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(note.title)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
                     .lineLimit(1)
-
-                HStack(spacing: 8) {
-                    Button(activeNote.isPinned ? "Unpin" : "Pin", systemImage: activeNote.isPinned ? "pin.slash" : "pin", action: appDelegate.toggleActiveNotePin)
-                        .disabled(activeNote.isFrozen)
-                        .frame(maxWidth: .infinity)
-                    Button(activeNote.isFrozen ? "Unfreeze" : "Freeze", systemImage: activeNote.isFrozen ? "lock.open" : "snowflake", action: appDelegate.toggleActiveNoteFreeze)
-                        .frame(maxWidth: .infinity)
-                }
-
-                HStack(spacing: 8) {
-                    Button("Add Photo…", systemImage: "photo.badge.plus", action: appDelegate.addPhotoToActiveNote)
-                        .disabled(activeNote.isFrozen)
-                        .frame(maxWidth: .infinity)
-                    Menu {
-                        Button("Export as PDF…", action: appDelegate.exportActiveNoteAsPDF)
-                        Button("Export as PNG…", action: appDelegate.exportActiveNoteAsPNG)
-                        Button("Export as JPEG…", action: appDelegate.exportActiveNoteAsJPEG)
-                    } label: {
-                        Label("Export", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            } else {
-                Label("Focus a note window to pin, freeze, add photos, or export.", systemImage: "cursorarrow.click")
-                    .font(.caption)
+                Text(isOpen ? "Active window" : "In background")
+                    .font(.system(size: 9.5))
                     .foregroundStyle(.secondary)
             }
 
-            Divider()
+            Spacer(minLength: 4)
 
-            Button("Export JSON Backup…", systemImage: "externaldrive.badge.plus", action: appDelegate.exportJSONBackup)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button("Settings & App Doctor…", systemImage: "gearshape", action: appDelegate.showSettingsWindow)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button("Quit Floats", systemImage: "power", action: appDelegate.quitApp)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if note.isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.orange.opacity(0.85))
+            }
+            if note.isFrozen {
+                Image(systemName: "snowflake")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.cyan)
+            }
         }
-        .padding(14)
-        .frame(width: 300)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            appDelegate.selectNote(note.id)
+        }
+        .onTapGesture(count: 2) {
+            appDelegate.showNote(note.id)
+        }
+    }
+
+    private func iconAction(
+        systemName: String,
+        tint: Color? = nil,
+        disabled: Bool = false,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : (tint ?? Color.primary.opacity(0.85)))
+                .frame(width: 28, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
     }
 }

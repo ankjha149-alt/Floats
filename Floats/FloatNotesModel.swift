@@ -2,6 +2,31 @@ import AppKit
 import Foundation
 import SwiftUI
 
+struct NoteWindowFrame: Codable, Equatable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    var nsRect: NSRect {
+        NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    init(rect: NSRect) {
+        self.x = rect.origin.x
+        self.y = rect.origin.y
+        self.width = rect.size.width
+        self.height = rect.size.height
+    }
+}
+
 struct FloatNote: Codable, Identifiable, Equatable {
     var id: UUID
     var text: String
@@ -13,6 +38,9 @@ struct FloatNote: Codable, Identifiable, Equatable {
     var imageSizeRatio: Double
     var isFrozen: Bool
     var isPinned: Bool
+    var isCollapsed: Bool
+    var windowFrame: NoteWindowFrame?
+    var deletedAt: Date?
     var createdAt: Date
     var updatedAt: Date
 
@@ -27,6 +55,9 @@ struct FloatNote: Codable, Identifiable, Equatable {
         imageSizeRatio: Double = 0.72,
         isFrozen: Bool = false,
         isPinned: Bool = true,
+        isCollapsed: Bool = false,
+        windowFrame: NoteWindowFrame? = nil,
+        deletedAt: Date? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -40,13 +71,17 @@ struct FloatNote: Codable, Identifiable, Equatable {
         self.imageSizeRatio = min(max(imageSizeRatio, 0.35), 1.0)
         self.isFrozen = isFrozen
         self.isPinned = isPinned
+        self.isCollapsed = isCollapsed
+        self.windowFrame = windowFrame
+        self.deletedAt = deletedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, text, textBelowPhotos, fontName, fontSize, colorHex, backgroundHex
-        case imageFilenames, imageSizeRatio, isFrozen, isPinned, createdAt, updatedAt
+        case imageFilenames, imageSizeRatio, isFrozen, isPinned, isCollapsed
+        case windowFrame, deletedAt, createdAt, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -69,6 +104,9 @@ struct FloatNote: Codable, Identifiable, Equatable {
         imageSizeRatio = rawRatio.isFinite ? min(max(rawRatio, 0.35), 1.0) : 0.72
         isFrozen = try values.decodeIfPresent(Bool.self, forKey: .isFrozen) ?? false
         isPinned = try values.decodeIfPresent(Bool.self, forKey: .isPinned) ?? true
+        isCollapsed = try values.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
+        windowFrame = try values.decodeIfPresent(NoteWindowFrame.self, forKey: .windowFrame)
+        deletedAt = try values.decodeIfPresent(Date.self, forKey: .deletedAt)
         createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try values.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
     }
@@ -85,6 +123,9 @@ struct FloatNote: Codable, Identifiable, Equatable {
         try container.encode(imageSizeRatio, forKey: .imageSizeRatio)
         try container.encode(isFrozen, forKey: .isFrozen)
         try container.encode(isPinned, forKey: .isPinned)
+        try container.encode(isCollapsed, forKey: .isCollapsed)
+        try container.encodeIfPresent(windowFrame, forKey: .windowFrame)
+        try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
     }
@@ -94,6 +135,67 @@ struct FloatNote: Codable, Identifiable, Equatable {
         if !firstLine.isEmpty { return String(firstLine.prefix(48)) }
         if !imageFilenames.isEmpty { return "Photo Note" }
         return "New Note"
+    }
+
+    var tags: [String] {
+        var found: [String] = []
+        let pattern = #"(?:^|\s)(#[A-Za-z0-9_-]{2,24})"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        for match in matches where match.numberOfRanges > 1 {
+            let tag = nsText.substring(with: match.range(at: 1)).lowercased()
+            if !found.contains(tag) { found.append(tag) }
+        }
+        return found
+    }
+}
+
+enum NoteChecklist {
+    static func toggleCheckbox(in text: String, atCharacterIndex index: Int) -> String? {
+        let ns = text as NSString
+        guard index >= 0 && index <= ns.length else { return nil }
+        let lineRange = ns.lineRange(for: NSRange(location: min(index, max(ns.length - 1, 0)), length: 0))
+        let line = ns.substring(with: lineRange)
+
+        let pairs: [(String, String)] = [
+            ("☐ ", "☑ "),
+            ("☑ ", "☐ "),
+            ("- [ ] ", "- [x] "),
+            ("- [x] ", "- [ ] "),
+            ("- [X] ", "- [ ] "),
+            ("[ ] ", "[x] "),
+            ("[x] ", "[ ] "),
+            ("[X] ", "[ ] ")
+        ]
+
+        let trimmedLeadingCount = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+        let contentStart = line.index(line.startIndex, offsetBy: trimmedLeadingCount)
+        let rest = String(line[contentStart...])
+
+        for (from, to) in pairs {
+            if rest.hasPrefix(from) {
+                let prefix = String(line[..<contentStart])
+                let updatedLine = prefix + to + rest.dropFirst(from.count)
+                return ns.replacingCharacters(in: lineRange, with: updatedLine)
+            }
+        }
+        return nil
+    }
+
+    static func continuationPrefix(forLine line: String) -> String? {
+        let leading = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+        let rest = line.dropFirst(leading.count)
+        if rest.hasPrefix("☐ ") || rest.hasPrefix("☑ ") {
+            return leading + "☐ "
+        }
+        if rest.hasPrefix("- [ ] ") || rest.hasPrefix("- [x] ") || rest.hasPrefix("- [X] ") {
+            return leading + "- [ ] "
+        }
+        if rest.hasPrefix("[ ] ") || rest.hasPrefix("[x] ") || rest.hasPrefix("[X] ") {
+            return leading + "[ ] "
+        }
+        return nil
     }
 }
 
@@ -115,11 +217,16 @@ struct FloatsBackupArchive: Codable {
 @MainActor
 final class NoteStore: ObservableObject {
     @Published private(set) var notes: [FloatNote] = []
+    @Published private(set) var trashedNotes: [FloatNote] = []
+
     private let fileURL: URL
+    private let trashFileURL: URL
     private let imageDirectory: URL
+    private let backupDirectory: URL?
     private let preferences: UserDefaults
     private let imageCache = NSCache<NSString, NSImage>()
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var lastRollingBackupDate: Date?
 
     init(storageURL: URL? = nil, preferences: UserDefaults = .standard) {
         self.preferences = preferences
@@ -128,7 +235,9 @@ final class NoteStore: ObservableObject {
 
         if let storageURL {
             fileURL = storageURL
+            trashFileURL = storageURL.deletingLastPathComponent().appendingPathComponent("trash.json")
             imageDirectory = storageURL.deletingLastPathComponent().appendingPathComponent("Floats-Images", isDirectory: true)
+            backupDirectory = nil
             try? FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
             load()
             return
@@ -137,13 +246,31 @@ final class NoteStore: ObservableObject {
         let folder = support.appendingPathComponent("Floats", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         fileURL = folder.appendingPathComponent("notes.json")
+        trashFileURL = folder.appendingPathComponent("trash.json")
         imageDirectory = folder.appendingPathComponent("Images", isDirectory: true)
+        let backups = folder.appendingPathComponent("Backups", isDirectory: true)
+        backupDirectory = backups
         try? FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: backups, withIntermediateDirectories: true)
         load()
     }
 
     func note(id: UUID) -> FloatNote? {
         notes.first { $0.id == id }
+    }
+
+    var allTags: [String] {
+        var set = Set<String>()
+        for n in notes {
+            for t in n.tags { set.insert(t) }
+        }
+        return set.sorted()
+    }
+
+    var rollingBackupCount: Int {
+        guard let backupDirectory else { return 0 }
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: backupDirectory.path)) ?? []
+        return items.filter { $0.hasSuffix(".json") }.count
     }
 
     @discardableResult
@@ -182,9 +309,58 @@ final class NoteStore: ObservableObject {
         }
     }
 
+    func updateWindowFrame(id: UUID, frame: NoteWindowFrame) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        if notes[index].windowFrame == frame { return }
+        notes[index].windowFrame = frame
+        scheduleSave()
+    }
+
+    func setCollapsed(id: UUID, collapsed: Bool) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard !notes[index].isFrozen else { return }
+        if notes[index].isCollapsed == collapsed { return }
+        notes[index].isCollapsed = collapsed
+        saveNow()
+    }
+
     func flush() {
         guard pendingSaveWorkItem != nil else { return }
         saveNow()
+    }
+
+    /// Permanently deletes a note and its attached image files.
+    @discardableResult
+    func duplicateNote(id: UUID) -> UUID? {
+        guard let source = note(id: id) else { return nil }
+        var copiedImages: [String] = []
+        for filename in source.imageFilenames {
+            if let data = try? Data(contentsOf: imageURL(for: filename)) {
+                let newName = "\(UUID().uuidString).png"
+                if (try? data.write(to: imageURL(for: newName), options: .atomic)) != nil {
+                    copiedImages.append(newName)
+                }
+            }
+        }
+        let shiftedFrame = source.windowFrame.map {
+            NoteWindowFrame(x: $0.x + 28, y: $0.y - 28, width: $0.width, height: $0.height)
+        }
+        let copy = FloatNote(
+            text: source.text,
+            fontName: source.fontName,
+            fontSize: source.fontSize,
+            colorHex: source.colorHex,
+            backgroundHex: source.backgroundHex,
+            imageFilenames: copiedImages,
+            imageSizeRatio: source.imageSizeRatio,
+            isFrozen: false,
+            isPinned: source.isPinned,
+            isCollapsed: false,
+            windowFrame: shiftedFrame
+        )
+        notes.insert(copy, at: 0)
+        saveNow()
+        return copy.id
     }
 
     func delete(id: UUID) {
@@ -197,6 +373,49 @@ final class NoteStore: ObservableObject {
         }
         notes.removeAll { $0.id == id }
         saveNow()
+    }
+
+    /// Moves an unfrozen note into Recently Deleted (30-day recoverable Trash).
+    func moveToTrash(id: UUID) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard !notes[index].isFrozen else { return }
+        var trashed = notes.remove(at: index)
+        trashed.deletedAt = Date()
+        trashed.isCollapsed = false
+        trashedNotes.insert(trashed, at: 0)
+        saveNow()
+        saveTrashNow()
+    }
+
+    func restoreFromTrash(id: UUID) {
+        guard let index = trashedNotes.firstIndex(where: { $0.id == id }) else { return }
+        var restored = trashedNotes.remove(at: index)
+        restored.deletedAt = nil
+        restored.updatedAt = Date()
+        notes.insert(restored, at: 0)
+        saveNow()
+        saveTrashNow()
+    }
+
+    func permanentlyDeleteFromTrash(id: UUID) {
+        guard let index = trashedNotes.firstIndex(where: { $0.id == id }) else { return }
+        let removed = trashedNotes.remove(at: index)
+        for filename in removed.imageFilenames {
+            imageCache.removeObject(forKey: filename as NSString)
+            try? FileManager.default.removeItem(at: imageURL(for: filename))
+        }
+        saveTrashNow()
+    }
+
+    func emptyTrash() {
+        for note in trashedNotes {
+            for filename in note.imageFilenames {
+                imageCache.removeObject(forKey: filename as NSString)
+                try? FileManager.default.removeItem(at: imageURL(for: filename))
+            }
+        }
+        trashedNotes.removeAll()
+        saveTrashNow()
     }
 
     func imageURL(for filename: String) -> URL {
@@ -254,11 +473,11 @@ final class NoteStore: ObservableObject {
         update(note)
     }
 
-    // MARK: - Backup & Local-Only App Doctor Diagnostics
+    // MARK: - Backup, Restore & Local-Only App Doctor Diagnostics
 
     func exportJSONBackup(to destinationURL: URL) throws {
         flush()
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0"
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1"
         let archive = FloatsBackupArchive(schemaVersion: 2, exportedAt: Date(), appVersion: appVersion, notes: notes)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -268,12 +487,53 @@ final class NoteStore: ObservableObject {
         try data.write(to: destinationURL, options: .atomic)
     }
 
+    @discardableResult
+    func importJSONBackup(from sourceURL: URL, replaceExisting: Bool) throws -> Int {
+        let data = try Data(contentsOf: sourceURL)
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let defaultDecoder = JSONDecoder()
+
+        let importedNotes: [FloatNote]
+        if let archive = try? isoDecoder.decode(FloatsBackupArchive.self, from: data) {
+            importedNotes = archive.notes
+        } else if let archive = try? defaultDecoder.decode(FloatsBackupArchive.self, from: data) {
+            importedNotes = archive.notes
+        } else if let rawNotes = try? isoDecoder.decode([FloatNote].self, from: data) {
+            importedNotes = rawNotes
+        } else {
+            importedNotes = try defaultDecoder.decode([FloatNote].self, from: data)
+        }
+
+        if replaceExisting {
+            notes = importedNotes
+        } else {
+            var existingIDs = Set(notes.map(\.id))
+            var merged = notes
+            for var item in importedNotes {
+                if existingIDs.contains(item.id) {
+                    item.id = UUID()
+                }
+                existingIDs.insert(item.id)
+                merged.append(item)
+            }
+            notes = merged
+        }
+        saveNow(forceBackup: true)
+        return importedNotes.count
+    }
+
     func runDiagnostics(offScreenWindowCount: Int) -> [FloatsDiagnosticIssue] {
         var issues: [FloatsDiagnosticIssue] = []
 
-        // 1. Storage health
+        // 1. Storage & rolling backups health
         if FileManager.default.fileExists(atPath: fileURL.path) {
-            issues.append(FloatsDiagnosticIssue(severity: .ok, title: "Notes storage healthy", detail: "\(notes.count) notes stored locally in Application Support."))
+            let backupDetail = backupDirectory != nil ? " · \(rollingBackupCount) rolling snapshot(s) kept locally." : "."
+            issues.append(FloatsDiagnosticIssue(
+                severity: .ok,
+                title: "Notes storage healthy",
+                detail: "\(notes.count) active note(s), \(trashedNotes.count) in Trash\(backupDetail)"
+            ))
         } else {
             issues.append(FloatsDiagnosticIssue(severity: .warning, title: "Notes file not yet created", detail: "Will be created automatically on next save."))
         }
@@ -281,7 +541,7 @@ final class NoteStore: ObservableObject {
         // 2. Missing image references
         var missingRefs = 0
         var referencedFiles = Set<String>()
-        for note in notes {
+        for note in notes + trashedNotes {
             for name in note.imageFilenames {
                 referencedFiles.insert(name)
                 if !FileManager.default.fileExists(atPath: imageURL(for: name).path) {
@@ -326,7 +586,6 @@ final class NoteStore: ObservableObject {
     func repairSafeIssues() -> Int {
         var fixes = 0
 
-        // Remove missing image references from unfrozen notes
         for i in notes.indices {
             if notes[i].isFrozen { continue }
             let existing = notes[i].imageFilenames.filter { FileManager.default.fileExists(atPath: imageURL(for: $0).path) }
@@ -336,8 +595,7 @@ final class NoteStore: ObservableObject {
             }
         }
 
-        // Remove orphan image files
-        let referenced = Set(notes.flatMap(\.imageFilenames))
+        let referenced = Set((notes + trashedNotes).flatMap(\.imageFilenames))
         let diskImages = (try? FileManager.default.contentsOfDirectory(atPath: imageDirectory.path)) ?? []
         for file in diskImages where !file.hasPrefix(".") && !referenced.contains(file) {
             if (try? FileManager.default.removeItem(at: imageURL(for: file))) != nil {
@@ -345,7 +603,6 @@ final class NoteStore: ObservableObject {
             }
         }
 
-        // Clamp unreadable opacity
         let opacity = (preferences.object(forKey: "Floats.noteOpacity") as? Double) ?? 0.94
         if opacity < 0.35 {
             preferences.set(0.94, forKey: "Floats.noteOpacity")
@@ -363,9 +620,26 @@ final class NoteStore: ObservableObject {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let saved = try? JSONDecoder().decode([FloatNote].self, from: data) else { return }
-        notes = saved
+        if let data = try? Data(contentsOf: fileURL),
+           let saved = try? JSONDecoder().decode([FloatNote].self, from: data) {
+            notes = saved
+        }
+        if let trashData = try? Data(contentsOf: trashFileURL),
+           let savedTrash = try? JSONDecoder().decode([FloatNote].self, from: trashData) {
+            let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
+            var kept: [FloatNote] = []
+            for item in savedTrash {
+                if let deletedAt = item.deletedAt, deletedAt < cutoff {
+                    for filename in item.imageFilenames {
+                        try? FileManager.default.removeItem(at: imageURL(for: filename))
+                    }
+                } else {
+                    kept.append(item)
+                }
+            }
+            trashedNotes = kept
+            if kept.count != savedTrash.count { saveTrashNow() }
+        }
     }
 
     private func scheduleSave() {
@@ -377,11 +651,50 @@ final class NoteStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func saveNow() {
+    private func saveNow(forceBackup: Bool = false) {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
         guard let data = try? JSONEncoder().encode(notes) else { return }
         try? data.write(to: fileURL, options: .atomic)
+        writeRollingBackupIfNeeded(force: forceBackup)
+    }
+
+    private func saveTrashNow() {
+        guard let data = try? JSONEncoder().encode(trashedNotes) else { return }
+        try? data.write(to: trashFileURL, options: .atomic)
+    }
+
+    private func writeRollingBackupIfNeeded(force: Bool) {
+        guard let backupDirectory, !notes.isEmpty else { return }
+        let now = Date()
+        if !force, let last = lastRollingBackupDate, now.timeIntervalSince(last) < 300 {
+            return
+        }
+        lastRollingBackupDate = now
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let dest = backupDirectory.appendingPathComponent("notes-snapshot-\(fmt.string(from: now)).json")
+        let archive = FloatsBackupArchive(
+            schemaVersion: 2,
+            exportedAt: now,
+            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1",
+            notes: notes
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let encoded = try? encoder.encode(archive) {
+            try? encoded.write(to: dest, options: .atomic)
+        }
+        // Keep only the latest 5 snapshots
+        if let files = try? FileManager.default.contentsOfDirectory(at: backupDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            let jsonFiles = files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+            if jsonFiles.count > 5 {
+                for stale in jsonFiles.dropFirst(5) {
+                    try? FileManager.default.removeItem(at: stale)
+                }
+            }
+        }
     }
 }
 
@@ -433,5 +746,12 @@ extension NSColor {
             blue: CGFloat(b) / 255,
             alpha: CGFloat(a) / 255
         )
+    }
+
+    static func isLightHex(_ hex: String) -> Bool {
+        let color = NSColor(hex: hex)
+        guard let rgb = color.usingColorSpace(.sRGB) else { return true }
+        let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+        return luminance > 0.55
     }
 }
