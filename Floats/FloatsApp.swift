@@ -34,9 +34,7 @@ private struct FloatsMenu: View {
     @ObservedObject var appDelegate: AppDelegate
     @ObservedObject var store: NoteStore
 
-    private var selectedNote: FloatNote? {
-        appDelegate.activeNote
-    }
+    private var selectedNote: FloatNote? { appDelegate.activeNote }
 
     private var sortedNotes: [FloatNote] {
         store.notes.sorted { a, b in
@@ -49,10 +47,8 @@ private struct FloatsMenu: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Minimal Header
             HStack(spacing: 8) {
-                Text("Floats")
-                    .font(.headline)
+                Text("Floats").font(.headline)
                 Text("\(appDelegate.openNoteWindowCount) open")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
@@ -69,7 +65,6 @@ private struct FloatsMenu: View {
                 .help("New Note (⌘⇧N)")
             }
 
-            // Active & Background Windows Selector
             if !sortedNotes.isEmpty {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 3) {
@@ -87,7 +82,6 @@ private struct FloatsMenu: View {
                     .padding(.vertical, 14)
             }
 
-            // Compact Action Bar for Selected Note
             if let note = selectedNote {
                 Divider()
                 HStack(spacing: 4) {
@@ -107,40 +101,30 @@ private struct FloatsMenu: View {
                         tint: note.isPinned ? .orange : nil,
                         disabled: note.isFrozen,
                         help: note.isPinned ? "Unpin Note" : "Pin on Top"
-                    ) {
-                        appDelegate.togglePin(for: note.id)
-                    }
+                    ) { appDelegate.togglePin(for: note.id) }
 
                     iconAction(
                         systemName: note.isCollapsed ? "chevron.down" : "chevron.up",
                         disabled: note.isFrozen,
                         help: note.isCollapsed ? "Expand Note" : "Collapse Note"
-                    ) {
-                        appDelegate.toggleCollapse(id: note.id)
-                    }
+                    ) { appDelegate.toggleCollapse(id: note.id) }
 
                     iconAction(
                         systemName: note.isFrozen ? "snowflake" : "lock.open",
                         tint: note.isFrozen ? .cyan : nil,
                         help: note.isFrozen ? "Unfreeze Note" : "Freeze Note"
-                    ) {
-                        appDelegate.toggleFreeze(for: note.id)
-                    }
+                    ) { appDelegate.toggleFreeze(for: note.id) }
 
                     iconAction(
                         systemName: "photo.badge.plus",
                         disabled: note.isFrozen,
                         help: "Insert Image…"
-                    ) {
-                        appDelegate.addPhoto(to: note.id)
-                    }
+                    ) { appDelegate.addPhoto(to: note.id) }
 
                     iconAction(
                         systemName: "square.and.arrow.up",
                         help: "Export Note…"
-                    ) {
-                        appDelegate.exportNote(id: note.id)
-                    }
+                    ) { appDelegate.exportNote(id: note.id) }
 
                     Spacer(minLength: 4)
 
@@ -149,16 +133,13 @@ private struct FloatsMenu: View {
                         tint: .red.opacity(0.85),
                         disabled: note.isFrozen,
                         help: note.isFrozen ? "Unfreeze before deleting" : "Move to Trash"
-                    ) {
-                        appDelegate.moveNoteToTrash(note.id)
-                    }
+                    ) { appDelegate.moveNoteToTrash(note.id) }
                 }
             }
 
             Divider()
 
-            // Minimal Footer Bar
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Button(action: appDelegate.openNoteWindowCount > 0 ? appDelegate.hideAllNotes : appDelegate.showAllNotes) {
                     Label(appDelegate.openNoteWindowCount > 0 ? "Hide All" : "Show All",
                           systemImage: appDelegate.openNoteWindowCount > 0 ? "eye.slash" : "eye")
@@ -181,7 +162,7 @@ private struct FloatsMenu: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .help("Settings & App Doctor")
+                .help("Settings")
 
                 Button(action: appDelegate.quitApp) {
                     Image(systemName: "power")
@@ -200,7 +181,6 @@ private struct FloatsMenu: View {
         let isSelected = (selectedNote?.id == note.id)
 
         return HStack(spacing: 8) {
-            // Color swatch + active/background status dot
             ZStack(alignment: .bottomTrailing) {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(Color(hex: note.backgroundHex ?? "#FFF4D6"))
@@ -227,14 +207,10 @@ private struct FloatsMenu: View {
             Spacer(minLength: 4)
 
             if note.isPinned {
-                Image(systemName: "pin.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.orange.opacity(0.85))
+                Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.orange.opacity(0.85))
             }
             if note.isFrozen {
-                Image(systemName: "snowflake")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.cyan)
+                Image(systemName: "snowflake").font(.system(size: 9)).foregroundStyle(.cyan)
             }
         }
         .padding(.horizontal, 8)
@@ -248,12 +224,7 @@ private struct FloatsMenu: View {
                 .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture {
-            appDelegate.selectNote(note.id)
-        }
-        .onTapGesture(count: 2) {
-            appDelegate.showNote(note.id)
-        }
+        .onTapGesture { appDelegate.selectNote(note.id) }
     }
 
     private func iconAction(

@@ -46,10 +46,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile Floats.exe (Windows x64)
+      - name: Compile Floats.exe (Windows x64, -O3 LTO)
         shell: bash
         run: |
-          g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows \
+          g++ -std=c++17 -O3 -flto -s -Wall -Wno-unused-parameter -municode -mwindows \
             -static -static-libgcc -static-libstdc++ \
             Windows/FloatsWin.cpp \
             -o Floats.exe \
@@ -64,26 +64,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create or update v2.1 GitHub Release (macOS + Windows)
+      - name: Create or update v2.2 GitHub Release (macOS + Windows)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTES="## Floats 2.1 (macOS Apple Silicon + Windows 10/11 x64)
+          NOTES="## Floats 2.2 (Final Release — macOS Apple Silicon & Windows 10/11 x64)
 
-          - **Clean Rounded Note Windows**: Full-bleed continuous corners with customizable Window Shape (macOS) and native Windows 11 DWM rounded cards.
-          - **Minimal Menu Bar / System Tray**: Live open-window count and active/background window selector.
-          - **Complete Right-Click Menu & Drag-and-Drop**: Insert images, clickable checklists, styling, pin, collapse, freeze, duplicate, export, and Launch at Login.
-          - **100% Local & Lightweight**: Native Swift/AppKit on macOS and standalone Win32/GDI+ \`Floats.exe\` on Windows — zero accounts or extra runtimes.
+          - **Refined Frosted Glass & Zero-Lag Switching (macOS):** Streamlined 3-tab Settings (\`Appearance\`, \`Typography\`, \`Behavior\`) with pure white frosted-glass glow, centered card headers, tickless sliders, pre-mounted GPU-composited panes, and instant note switching.
+          - **Glowing Focus Timer (macOS & Windows):** Start 5m, 15m, 25m, 45m (or custom on macOS) countdowns on any note with a hairline top progress bar, pulsing golden-coral completion glow, and audio chime.
+          - **Edge-Docking \"Peek\" Notes (macOS & Windows):** Drag any note to the left or right screen edge (or use the context menu) to tuck it into a 24 px tab that glides out on hover.
+          - **Smart Inline Formatting (macOS):** Automatic live styling for \`# Headings\`, \`## Subheadings\`, \`\\\`code\\\`\`, \`- bullets\`, and checked items directly in \`NSTextStorage\`.
+          - **Ultra-Compact Resizing & Contrast Guard (macOS & Windows):** Smooth free resizing down to \`150 × 84\` (\`150 × 36\` collapsed) with automatic light/dark text contrast protection.
+          - **Heavily Optimized Windows Native Build:** Compiled with \`-O3 -flto -s\` static C++17, double-buffered flicker-free \`WM_PAINT\` (\`CreateCompatibleDC\` + \`BitBlt\`), and zero external runtime dependencies.
 
           **Downloads:**
-          - **macOS (Apple Silicon):** \`Floats-macOS-arm64.zip\`
-          - **Windows 10/11 (64-bit):** \`Floats-2.1-Windows-x64.zip\`"
+          - **macOS (Apple Silicon):** \`Floats-2.2-macOS-arm64.zip\`
+          - **Windows 10/11 (64-bit):** \`Floats-2.2-Windows-x64.zip\`"
 
-          if gh release view v2.1 >/dev/null 2>&1; then
-            gh release edit v2.1 --title "Floats 2.1" --notes "$NOTES"
-            gh release upload v2.1 dist/Floats-macOS-arm64.zip dist/Floats-2.1-Windows-x64.zip --clobber
+          if gh release view v2.2 >/dev/null 2>&1; then
+            gh release edit v2.2 --title "Floats 2.2" --notes "$NOTES" --latest
+            gh release upload v2.2 dist/Floats-2.2-macOS-arm64.zip dist/Floats-2.2-Windows-x64.zip --clobber
           else
-            gh release create v2.1 dist/Floats-macOS-arm64.zip dist/Floats-2.1-Windows-x64.zip \
-              --title "Floats 2.1" \
-              --notes "$NOTES"
+            gh release create v2.2 dist/Floats-2.2-macOS-arm64.zip dist/Floats-2.2-Windows-x64.zip \
+              --title "Floats 2.2" \
+              --notes "$NOTES" \
+              --latest
           fi

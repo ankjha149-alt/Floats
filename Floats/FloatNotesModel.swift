@@ -2,6 +2,11 @@ import AppKit
 import Foundation
 import SwiftUI
 
+enum NoteDockEdge: String, Codable, Equatable {
+    case left
+    case right
+}
+
 struct NoteWindowFrame: Codable, Equatable {
     var x: Double
     var y: Double
@@ -40,6 +45,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
     var isPinned: Bool
     var isCollapsed: Bool
     var windowFrame: NoteWindowFrame?
+    var dockedEdge: NoteDockEdge?
     var deletedAt: Date?
     var createdAt: Date
     var updatedAt: Date
@@ -57,6 +63,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
         isPinned: Bool = true,
         isCollapsed: Bool = false,
         windowFrame: NoteWindowFrame? = nil,
+        dockedEdge: NoteDockEdge? = nil,
         deletedAt: Date? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -73,6 +80,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
         self.isPinned = isPinned
         self.isCollapsed = isCollapsed
         self.windowFrame = windowFrame
+        self.dockedEdge = dockedEdge
         self.deletedAt = deletedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -81,7 +89,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, text, textBelowPhotos, fontName, fontSize, colorHex, backgroundHex
         case imageFilenames, imageSizeRatio, isFrozen, isPinned, isCollapsed
-        case windowFrame, deletedAt, createdAt, updatedAt
+        case windowFrame, dockedEdge, deletedAt, createdAt, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -89,11 +97,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
         id = try values.decode(UUID.self, forKey: .id)
         let mainText = try values.decodeIfPresent(String.self, forKey: .text) ?? ""
         let belowText = try values.decodeIfPresent(String.self, forKey: .textBelowPhotos) ?? ""
-        if !belowText.isEmpty {
-            text = mainText.isEmpty ? belowText : "\(mainText)\n\n\(belowText)"
-        } else {
-            text = mainText
-        }
+        text = !belowText.isEmpty ? (mainText.isEmpty ? belowText : "\(mainText)\n\n\(belowText)") : mainText
         fontName = try values.decodeIfPresent(String.self, forKey: .fontName) ?? "Avenir Next"
         let rawSize = try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? 16
         fontSize = rawSize.isFinite ? min(max(rawSize, 10), 36) : 16
@@ -106,6 +110,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
         isPinned = try values.decodeIfPresent(Bool.self, forKey: .isPinned) ?? true
         isCollapsed = try values.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
         windowFrame = try values.decodeIfPresent(NoteWindowFrame.self, forKey: .windowFrame)
+        dockedEdge = try values.decodeIfPresent(NoteDockEdge.self, forKey: .dockedEdge)
         deletedAt = try values.decodeIfPresent(Date.self, forKey: .deletedAt)
         createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try values.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
@@ -125,6 +130,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
         try container.encode(isPinned, forKey: .isPinned)
         try container.encode(isCollapsed, forKey: .isCollapsed)
         try container.encodeIfPresent(windowFrame, forKey: .windowFrame)
+        try container.encodeIfPresent(dockedEdge, forKey: .dockedEdge)
         try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
@@ -139,8 +145,7 @@ struct FloatNote: Codable, Identifiable, Equatable {
 
     var tags: [String] {
         var found: [String] = []
-        let pattern = #"(?:^|\s)(#[A-Za-z0-9_-]{2,24})"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = Self.tagRegex else { return [] }
         let nsText = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
         for match in matches where match.numberOfRanges > 1 {
@@ -149,6 +154,8 @@ struct FloatNote: Codable, Identifiable, Equatable {
         }
         return found
     }
+
+    private static let tagRegex = try? NSRegularExpression(pattern: #"(?:^|\s)(#[A-Za-z0-9_-]{2,24})"#)
 }
 
 enum NoteChecklist {
@@ -159,14 +166,9 @@ enum NoteChecklist {
         let line = ns.substring(with: lineRange)
 
         let pairs: [(String, String)] = [
-            ("☐ ", "☑ "),
-            ("☑ ", "☐ "),
-            ("- [ ] ", "- [x] "),
-            ("- [x] ", "- [ ] "),
-            ("- [X] ", "- [ ] "),
-            ("[ ] ", "[x] "),
-            ("[x] ", "[ ] "),
-            ("[X] ", "[ ] ")
+            ("☐ ", "☑ "), ("☑ ", "☐ "),
+            ("- [ ] ", "- [x] "), ("- [x] ", "- [ ] "), ("- [X] ", "- [ ] "),
+            ("[ ] ", "[x] "), ("[x] ", "[ ] "), ("[X] ", "[ ] ")
         ]
 
         let trimmedLeadingCount = line.prefix(while: { $0 == " " || $0 == "\t" }).count
@@ -186,25 +188,11 @@ enum NoteChecklist {
     static func continuationPrefix(forLine line: String) -> String? {
         let leading = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
         let rest = line.dropFirst(leading.count)
-        if rest.hasPrefix("☐ ") || rest.hasPrefix("☑ ") {
-            return leading + "☐ "
-        }
-        if rest.hasPrefix("- [ ] ") || rest.hasPrefix("- [x] ") || rest.hasPrefix("- [X] ") {
-            return leading + "- [ ] "
-        }
-        if rest.hasPrefix("[ ] ") || rest.hasPrefix("[x] ") || rest.hasPrefix("[X] ") {
-            return leading + "[ ] "
-        }
+        if rest.hasPrefix("☐ ") || rest.hasPrefix("☑ ") { return leading + "☐ " }
+        if rest.hasPrefix("- [ ] ") || rest.hasPrefix("- [x] ") || rest.hasPrefix("- [X] ") { return leading + "- [ ] " }
+        if rest.hasPrefix("[ ] ") || rest.hasPrefix("[x] ") || rest.hasPrefix("[X] ") { return leading + "[ ] " }
         return nil
     }
-}
-
-struct FloatsDiagnosticIssue: Identifiable {
-    enum Severity { case ok, warning }
-    let id = UUID()
-    let severity: Severity
-    let title: String
-    let detail: String
 }
 
 struct FloatsBackupArchive: Codable {
@@ -222,22 +210,21 @@ final class NoteStore: ObservableObject {
     private let fileURL: URL
     private let trashFileURL: URL
     private let imageDirectory: URL
-    private let backupDirectory: URL?
     private let preferences: UserDefaults
     private let imageCache = NSCache<NSString, NSImage>()
+    private let ioQueue = DispatchQueue(label: "floats.storage.io", qos: .utility)
     private var pendingSaveWorkItem: DispatchWorkItem?
-    private var lastRollingBackupDate: Date?
+    private var hasUnsavedChanges = false
 
     init(storageURL: URL? = nil, preferences: UserDefaults = .standard) {
         self.preferences = preferences
-        imageCache.countLimit = 40
+        imageCache.countLimit = 48
         imageCache.totalCostLimit = 64 * 1024 * 1024
 
         if let storageURL {
             fileURL = storageURL
             trashFileURL = storageURL.deletingLastPathComponent().appendingPathComponent("trash.json")
             imageDirectory = storageURL.deletingLastPathComponent().appendingPathComponent("Floats-Images", isDirectory: true)
-            backupDirectory = nil
             try? FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
             load()
             return
@@ -248,10 +235,7 @@ final class NoteStore: ObservableObject {
         fileURL = folder.appendingPathComponent("notes.json")
         trashFileURL = folder.appendingPathComponent("trash.json")
         imageDirectory = folder.appendingPathComponent("Images", isDirectory: true)
-        let backups = folder.appendingPathComponent("Backups", isDirectory: true)
-        backupDirectory = backups
         try? FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: backups, withIntermediateDirectories: true)
         load()
     }
 
@@ -267,12 +251,6 @@ final class NoteStore: ObservableObject {
         return set.sorted()
     }
 
-    var rollingBackupCount: Int {
-        guard let backupDirectory else { return 0 }
-        let items = (try? FileManager.default.contentsOfDirectory(atPath: backupDirectory.path)) ?? []
-        return items.filter { $0.hasSuffix(".json") }.count
-    }
-
     @discardableResult
     func addNote() -> UUID {
         let keepOnTop = (preferences.object(forKey: "Floats.keepNotesOnTop") as? Bool) ?? true
@@ -283,7 +261,7 @@ final class NoteStore: ObservableObject {
             isPinned: keepOnTop
         )
         notes.insert(note, at: 0)
-        saveNow()
+        saveAsync()
         return note.id
     }
 
@@ -305,7 +283,7 @@ final class NoteStore: ObservableObject {
         if debounce {
             scheduleSave()
         } else {
-            saveNow()
+            saveAsync()
         }
     }
 
@@ -316,20 +294,35 @@ final class NoteStore: ObservableObject {
         scheduleSave()
     }
 
+    func setDockedEdge(id: UUID, edge: NoteDockEdge?) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        if notes[index].dockedEdge == edge { return }
+        notes[index].dockedEdge = edge
+        saveAsync()
+    }
+
     func setCollapsed(id: UUID, collapsed: Bool) {
         guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
         guard !notes[index].isFrozen else { return }
         if notes[index].isCollapsed == collapsed { return }
         notes[index].isCollapsed = collapsed
-        saveNow()
+        saveAsync()
     }
 
     func flush() {
-        guard pendingSaveWorkItem != nil else { return }
-        saveNow()
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+        guard hasUnsavedChanges else { return }
+        hasUnsavedChanges = false
+        let snapshot = notes
+        let dest = fileURL
+        ioQueue.sync {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: dest, options: .atomic)
+            }
+        }
     }
 
-    /// Permanently deletes a note and its attached image files.
     @discardableResult
     func duplicateNote(id: UUID) -> UUID? {
         guard let source = note(id: id) else { return nil }
@@ -359,7 +352,7 @@ final class NoteStore: ObservableObject {
             windowFrame: shiftedFrame
         )
         notes.insert(copy, at: 0)
-        saveNow()
+        saveAsync()
         return copy.id
     }
 
@@ -372,10 +365,9 @@ final class NoteStore: ObservableObject {
             }
         }
         notes.removeAll { $0.id == id }
-        saveNow()
+        saveAsync()
     }
 
-    /// Moves an unfrozen note into Recently Deleted (30-day recoverable Trash).
     func moveToTrash(id: UUID) {
         guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
         guard !notes[index].isFrozen else { return }
@@ -383,8 +375,8 @@ final class NoteStore: ObservableObject {
         trashed.deletedAt = Date()
         trashed.isCollapsed = false
         trashedNotes.insert(trashed, at: 0)
-        saveNow()
-        saveTrashNow()
+        saveAsync()
+        saveTrashAsync()
     }
 
     func restoreFromTrash(id: UUID) {
@@ -393,8 +385,8 @@ final class NoteStore: ObservableObject {
         restored.deletedAt = nil
         restored.updatedAt = Date()
         notes.insert(restored, at: 0)
-        saveNow()
-        saveTrashNow()
+        saveAsync()
+        saveTrashAsync()
     }
 
     func permanentlyDeleteFromTrash(id: UUID) {
@@ -404,7 +396,7 @@ final class NoteStore: ObservableObject {
             imageCache.removeObject(forKey: filename as NSString)
             try? FileManager.default.removeItem(at: imageURL(for: filename))
         }
-        saveTrashNow()
+        saveTrashAsync()
     }
 
     func emptyTrash() {
@@ -415,7 +407,7 @@ final class NoteStore: ObservableObject {
             }
         }
         trashedNotes.removeAll()
-        saveTrashNow()
+        saveTrashAsync()
     }
 
     func imageURL(for filename: String) -> URL {
@@ -436,9 +428,36 @@ final class NoteStore: ObservableObject {
         guard var note = note(id: noteID),
               !note.isFrozen,
               let image = NSImage(data: data),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let pngData = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else { return nil }
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
 
+        // Downscale huge 4K+ images cleanly to max 2048px edge for instant rendering & low RAM
+        let maxEdge: CGFloat = 2048
+        let origW = CGFloat(cgImage.width)
+        let origH = CGFloat(cgImage.height)
+        let finalRep: NSBitmapImageRep
+        if origW > maxEdge || origH > maxEdge {
+            let scale = min(maxEdge / origW, maxEdge / origH)
+            let newW = max(Int(origW * scale), 1)
+            let newH = max(Int(origH * scale), 1)
+            if let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: newW, pixelsHigh: newH,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                NSGraphicsContext.current?.imageInterpolation = .high
+                image.draw(in: NSRect(x: 0, y: 0, width: newW, height: newH))
+                NSGraphicsContext.restoreGraphicsState()
+                finalRep = rep
+            } else {
+                finalRep = NSBitmapImageRep(cgImage: cgImage)
+            }
+        } else {
+            finalRep = NSBitmapImageRep(cgImage: cgImage)
+        }
+
+        guard let pngData = finalRep.representation(using: .png, properties: [:]) else { return nil }
         let filename = "\(UUID().uuidString).png"
         let destination = imageURL(for: filename)
         do {
@@ -473,11 +492,9 @@ final class NoteStore: ObservableObject {
         update(note)
     }
 
-    // MARK: - Backup, Restore & Local-Only App Doctor Diagnostics
-
     func exportJSONBackup(to destinationURL: URL) throws {
         flush()
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1"
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2"
         let archive = FloatsBackupArchive(schemaVersion: 2, exportedAt: Date(), appVersion: appVersion, notes: notes)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -511,112 +528,18 @@ final class NoteStore: ObservableObject {
             var existingIDs = Set(notes.map(\.id))
             var merged = notes
             for var item in importedNotes {
-                if existingIDs.contains(item.id) {
-                    item.id = UUID()
-                }
+                if existingIDs.contains(item.id) { item.id = UUID() }
                 existingIDs.insert(item.id)
                 merged.append(item)
             }
             notes = merged
         }
-        saveNow(forceBackup: true)
+        saveAsync()
         return importedNotes.count
     }
 
-    func runDiagnostics(offScreenWindowCount: Int) -> [FloatsDiagnosticIssue] {
-        var issues: [FloatsDiagnosticIssue] = []
-
-        // 1. Storage & rolling backups health
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            let backupDetail = backupDirectory != nil ? " · \(rollingBackupCount) rolling snapshot(s) kept locally." : "."
-            issues.append(FloatsDiagnosticIssue(
-                severity: .ok,
-                title: "Notes storage healthy",
-                detail: "\(notes.count) active note(s), \(trashedNotes.count) in Trash\(backupDetail)"
-            ))
-        } else {
-            issues.append(FloatsDiagnosticIssue(severity: .warning, title: "Notes file not yet created", detail: "Will be created automatically on next save."))
-        }
-
-        // 2. Missing image references
-        var missingRefs = 0
-        var referencedFiles = Set<String>()
-        for note in notes + trashedNotes {
-            for name in note.imageFilenames {
-                referencedFiles.insert(name)
-                if !FileManager.default.fileExists(atPath: imageURL(for: name).path) {
-                    missingRefs += 1
-                }
-            }
-        }
-        if missingRefs == 0 {
-            issues.append(FloatsDiagnosticIssue(severity: .ok, title: "Image attachments verified", detail: "\(referencedFiles.count) attached image(s) found on disk."))
-        } else {
-            issues.append(FloatsDiagnosticIssue(severity: .warning, title: "\(missingRefs) missing image file(s)", detail: "Some notes reference deleted image files. Use Fix Safe Issues to clean stale references."))
-        }
-
-        // 3. Orphan image files
-        let diskImages = (try? FileManager.default.contentsOfDirectory(atPath: imageDirectory.path)) ?? []
-        let orphans = diskImages.filter { !$0.hasPrefix(".") && !referencedFiles.contains($0) }
-        if orphans.isEmpty {
-            issues.append(FloatsDiagnosticIssue(severity: .ok, title: "No orphan image files", detail: "Image folder has no unused files."))
-        } else {
-            issues.append(FloatsDiagnosticIssue(severity: .warning, title: "\(orphans.count) unused image file(s)", detail: "Orphan files in Floats/Images can be removed safely to reclaim disk space."))
-        }
-
-        // 4. Off-screen windows
-        if offScreenWindowCount == 0 {
-            issues.append(FloatsDiagnosticIssue(severity: .ok, title: "All note windows on screen", detail: "Every open note sits within an active display’s visible area."))
-        } else {
-            issues.append(FloatsDiagnosticIssue(severity: .warning, title: "\(offScreenWindowCount) off-screen note window(s)", detail: "Click Fix Safe Issues to bring all notes back onto your main display."))
-        }
-
-        // 5. Opacity safety
-        let opacity = (preferences.object(forKey: "Floats.noteOpacity") as? Double) ?? 0.94
-        if opacity < 0.35 {
-            issues.append(FloatsDiagnosticIssue(severity: .warning, title: "Very low note opacity (\(Int(opacity * 100))%)", detail: "Notes may be hard to read. Fix Safe Issues restores readable opacity."))
-        } else {
-            issues.append(FloatsDiagnosticIssue(severity: .ok, title: "Opacity within readable range", detail: "Current background opacity is \(Int(opacity * 100))%."))
-        }
-
-        return issues
-    }
-
-    @discardableResult
-    func repairSafeIssues() -> Int {
-        var fixes = 0
-
-        for i in notes.indices {
-            if notes[i].isFrozen { continue }
-            let existing = notes[i].imageFilenames.filter { FileManager.default.fileExists(atPath: imageURL(for: $0).path) }
-            if existing.count != notes[i].imageFilenames.count {
-                fixes += (notes[i].imageFilenames.count - existing.count)
-                notes[i].imageFilenames = existing
-            }
-        }
-
-        let referenced = Set((notes + trashedNotes).flatMap(\.imageFilenames))
-        let diskImages = (try? FileManager.default.contentsOfDirectory(atPath: imageDirectory.path)) ?? []
-        for file in diskImages where !file.hasPrefix(".") && !referenced.contains(file) {
-            if (try? FileManager.default.removeItem(at: imageURL(for: file))) != nil {
-                fixes += 1
-            }
-        }
-
-        let opacity = (preferences.object(forKey: "Floats.noteOpacity") as? Double) ?? 0.94
-        if opacity < 0.35 {
-            preferences.set(0.94, forKey: "Floats.noteOpacity")
-            fixes += 1
-        }
-
-        if fixes > 0 { saveNow() }
-        return fixes
-    }
-
     private func estimatedImageCost(_ image: NSImage) -> Int {
-        let w = max(Int(image.size.width), 1)
-        let h = max(Int(image.size.height), 1)
-        return w * h * 4
+        max(Int(image.size.width), 1) * max(Int(image.size.height), 1) * 4
     }
 
     private func load() {
@@ -638,61 +561,39 @@ final class NoteStore: ObservableObject {
                 }
             }
             trashedNotes = kept
-            if kept.count != savedTrash.count { saveTrashNow() }
+            if kept.count != savedTrash.count { saveTrashAsync() }
         }
     }
 
     private func scheduleSave() {
+        hasUnsavedChanges = true
         pendingSaveWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.saveNow()
+            self?.saveAsync()
         }
         pendingSaveWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
-    private func saveNow(forceBackup: Bool = false) {
+    private func saveAsync() {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        guard let data = try? JSONEncoder().encode(notes) else { return }
-        try? data.write(to: fileURL, options: .atomic)
-        writeRollingBackupIfNeeded(force: forceBackup)
+        hasUnsavedChanges = false
+        let snapshot = notes
+        let dest = fileURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: dest, options: .atomic)
+            }
+        }
     }
 
-    private func saveTrashNow() {
-        guard let data = try? JSONEncoder().encode(trashedNotes) else { return }
-        try? data.write(to: trashFileURL, options: .atomic)
-    }
-
-    private func writeRollingBackupIfNeeded(force: Bool) {
-        guard let backupDirectory, !notes.isEmpty else { return }
-        let now = Date()
-        if !force, let last = lastRollingBackupDate, now.timeIntervalSince(last) < 300 {
-            return
-        }
-        lastRollingBackupDate = now
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyyMMdd-HHmmss"
-        let dest = backupDirectory.appendingPathComponent("notes-snapshot-\(fmt.string(from: now)).json")
-        let archive = FloatsBackupArchive(
-            schemaVersion: 2,
-            exportedAt: now,
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1",
-            notes: notes
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        if let encoded = try? encoder.encode(archive) {
-            try? encoded.write(to: dest, options: .atomic)
-        }
-        // Keep only the latest 5 snapshots
-        if let files = try? FileManager.default.contentsOfDirectory(at: backupDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            let jsonFiles = files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
-            if jsonFiles.count > 5 {
-                for stale in jsonFiles.dropFirst(5) {
-                    try? FileManager.default.removeItem(at: stale)
-                }
+    private func saveTrashAsync() {
+        let snapshot = trashedNotes
+        let dest = trashFileURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: dest, options: .atomic)
             }
         }
     }
@@ -705,22 +606,12 @@ extension Color {
         Scanner(string: clean).scanHexInt64(&intVal)
         let a, r, g, b: UInt64
         switch clean.count {
-        case 3:
-            (a, r, g, b) = (255, (intVal >> 8) * 17, (intVal >> 4 & 0xF) * 17, (intVal & 0xF) * 17)
-        case 6:
-            (a, r, g, b) = (255, intVal >> 16, intVal >> 8 & 0xFF, intVal & 0xFF)
-        case 8:
-            (a, r, g, b) = (intVal >> 24, intVal >> 16 & 0xFF, intVal >> 8 & 0xFF, intVal & 0xFF)
-        default:
-            (a, r, g, b) = (255, 36, 36, 36)
+        case 3: (a, r, g, b) = (255, (intVal >> 8) * 17, (intVal >> 4 & 0xF) * 17, (intVal & 0xF) * 17)
+        case 6: (a, r, g, b) = (255, intVal >> 16, intVal >> 8 & 0xFF, intVal & 0xFF)
+        case 8: (a, r, g, b) = (intVal >> 24, intVal >> 16 & 0xFF, intVal >> 8 & 0xFF, intVal & 0xFF)
+        default: (a, r, g, b) = (255, 36, 36, 36)
         }
-        self.init(
-            .sRGB,
-            red: Double(r) / 255,
-            green: Double(g) / 255,
-            blue: Double(b) / 255,
-            opacity: Double(a) / 255
-        )
+        self.init(.sRGB, red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255, opacity: Double(a) / 255)
     }
 }
 
@@ -731,27 +622,17 @@ extension NSColor {
         Scanner(string: clean).scanHexInt64(&intVal)
         let a, r, g, b: UInt64
         switch clean.count {
-        case 3:
-            (a, r, g, b) = (255, (intVal >> 8) * 17, (intVal >> 4 & 0xF) * 17, (intVal & 0xF) * 17)
-        case 6:
-            (a, r, g, b) = (255, intVal >> 16, intVal >> 8 & 0xFF, intVal & 0xFF)
-        case 8:
-            (a, r, g, b) = (intVal >> 24, intVal >> 16 & 0xFF, intVal >> 8 & 0xFF, intVal & 0xFF)
-        default:
-            (a, r, g, b) = (255, 36, 36, 36)
+        case 3: (a, r, g, b) = (255, (intVal >> 8) * 17, (intVal >> 4 & 0xF) * 17, (intVal & 0xF) * 17)
+        case 6: (a, r, g, b) = (255, intVal >> 16, intVal >> 8 & 0xFF, intVal & 0xFF)
+        case 8: (a, r, g, b) = (intVal >> 24, intVal >> 16 & 0xFF, intVal >> 8 & 0xFF, intVal & 0xFF)
+        default: (a, r, g, b) = (255, 36, 36, 36)
         }
-        self.init(
-            srgbRed: CGFloat(r) / 255,
-            green: CGFloat(g) / 255,
-            blue: CGFloat(b) / 255,
-            alpha: CGFloat(a) / 255
-        )
+        self.init(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: CGFloat(a) / 255)
     }
 
     static func isLightHex(_ hex: String) -> Bool {
         let color = NSColor(hex: hex)
         guard let rgb = color.usingColorSpace(.sRGB) else { return true }
-        let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
-        return luminance > 0.55
+        return (0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent) > 0.55
     }
 }

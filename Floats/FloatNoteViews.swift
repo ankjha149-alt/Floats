@@ -59,8 +59,7 @@ enum NoteImageDrop {
            let paths = pasteboard.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [String] {
             urls = paths.map { URL(fileURLWithPath: $0).standardizedFileURL }
         }
-        if urls.isEmpty,
-           let items = pasteboard.pasteboardItems {
+        if urls.isEmpty, let items = pasteboard.pasteboardItems {
             for item in items {
                 if let str = item.string(forType: .fileURL), let url = fileURL(from: str) {
                     urls.append(resolvedFileURL(url))
@@ -89,16 +88,6 @@ enum NoteImageDrop {
               let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
         return bitmap.representation(using: .png, properties: [:])
     }
-
-    static func stripImageFilenameLines(from text: String) -> String {
-        let exts = [".png", ".jpg", ".jpeg", ".heic", ".tiff", ".tif", ".gif", ".webp"]
-        let filtered = text.components(separatedBy: .newlines).filter { line in
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if trimmed.isEmpty { return true }
-            return !exts.contains(where: { trimmed.hasSuffix($0) })
-        }
-        return filtered.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 }
 
 final class DropAwareTextView: NSTextView {
@@ -106,6 +95,9 @@ final class DropAwareTextView: NSTextView {
     var noteIsPinned = true
     var noteIsCollapsed = false
     var noteHasImages = false
+    var noteDockedEdge: NoteDockEdge?
+    var timerIsActive = false
+    var timerIsPaused = false
     var onImageURLsDropped: (([URL]) -> Void)?
     var onImageDataDropped: ((Data) -> Void)?
     var onTextMutated: ((String) -> Void)?
@@ -124,16 +116,88 @@ final class DropAwareTextView: NSTextView {
     var onSetTextColor: ((String) -> Void)?
     var onSetPaperColor: ((String?) -> Void)?
     var onSetPhotoSize: ((Double) -> Void)?
+    var onStartTimer: ((Int) -> Void)?
+    var onCustomTimer: (() -> Void)?
+    var onToggleTimerPause: (() -> Void)?
+    var onStopTimer: (() -> Void)?
+    var onDockLeft: (() -> Void)?
+    var onDockRight: (() -> Void)?
+    var onUndock: (() -> Void)?
 
     private let filePromiseQueue = OperationQueue()
+
+    private static let inlineCodeRegex = try? NSRegularExpression(pattern: #"`([^`\n]+)`"#)
+
+    func applySmartInlineFormatting(baseFont: NSFont, baseColor: NSColor, isLightPaper: Bool) {
+        guard !hasMarkedText(), let storage = textStorage else { return }
+        let fullStr = storage.string as NSString
+        let fullRange = NSRange(location: 0, length: fullStr.length)
+        guard fullRange.length > 0 else { return }
+
+        let savedSelection = selectedRange()
+        storage.beginEditing()
+
+        // Reset base attributes cleanly
+        storage.setAttributes([
+            .font: baseFont,
+            .foregroundColor: baseColor
+        ], range: fullRange)
+
+        let mutedColor = baseColor.withAlphaComponent(0.45)
+        let codeBg = isLightPaper ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.14)
+        let monoFont = NSFont.monospacedSystemFont(ofSize: max(baseFont.pointSize - 1, 10), weight: .regular)
+        let h1Font = NSFont(descriptor: baseFont.fontDescriptor.withSymbolicTraits(.bold), size: baseFont.pointSize + 4) ?? NSFont.boldSystemFont(ofSize: baseFont.pointSize + 4)
+        let h2Font = NSFont(descriptor: baseFont.fontDescriptor.withSymbolicTraits(.bold), size: baseFont.pointSize + 2) ?? NSFont.boldSystemFont(ofSize: baseFont.pointSize + 2)
+        let boldFont = NSFont(descriptor: baseFont.fontDescriptor.withSymbolicTraits(.bold), size: baseFont.pointSize) ?? NSFont.boldSystemFont(ofSize: baseFont.pointSize)
+
+        // Line-by-line styling (# Headings, - bullets, ☑ checked strikethrough)
+        var pos = 0
+        while pos < fullStr.length {
+            let lineRange = fullStr.lineRange(for: NSRange(location: pos, length: 0))
+            let line = fullStr.substring(with: lineRange)
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            let leadLen = line.count - trimmed.count
+
+            if trimmed.hasPrefix("# ") {
+                storage.addAttribute(.font, value: h1Font, range: lineRange)
+                let hashRange = NSRange(location: lineRange.location + leadLen, length: min(2, lineRange.length - leadLen))
+                storage.addAttribute(.foregroundColor, value: mutedColor, range: hashRange)
+            } else if trimmed.hasPrefix("## ") {
+                storage.addAttribute(.font, value: h2Font, range: lineRange)
+                let hashRange = NSRange(location: lineRange.location + leadLen, length: min(3, lineRange.length - leadLen))
+                storage.addAttribute(.foregroundColor, value: mutedColor, range: hashRange)
+            } else if trimmed.hasPrefix("☑ ") || trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") {
+                storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: lineRange)
+                storage.addAttribute(.foregroundColor, value: mutedColor, range: lineRange)
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("• ") {
+                let bulletRange = NSRange(location: lineRange.location + leadLen, length: min(2, lineRange.length - leadLen))
+                storage.addAttribute(.font, value: boldFont, range: bulletRange)
+                storage.addAttribute(.foregroundColor, value: NSColor.systemOrange, range: bulletRange)
+            }
+            pos = NSMaxRange(lineRange)
+        }
+
+        // Inline `code` spans
+        if let regex = Self.inlineCodeRegex {
+            let matches = regex.matches(in: storage.string, range: fullRange)
+            for match in matches {
+                storage.addAttribute(.font, value: monoFont, range: match.range)
+                storage.addAttribute(.backgroundColor, value: codeBg, range: match.range)
+            }
+        }
+
+        storage.endEditing()
+        let len = (storage.string as NSString).length
+        let loc = min(savedSelection.location, len)
+        setSelectedRange(NSRange(location: loc, length: min(savedSelection.length, len - loc)))
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         var types: [NSPasteboard.PasteboardType] = [
             .fileURL,
             NSPasteboard.PasteboardType("NSFilenamesPboardType"),
-            .tiff,
-            .png,
+            .tiff, .png,
             NSPasteboard.PasteboardType(UTType.image.identifier),
             NSPasteboard.PasteboardType(UTType.jpeg.identifier),
             NSPasteboard.PasteboardType(UTType.heic.identifier),
@@ -146,7 +210,6 @@ final class DropAwareTextView: NSTextView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
-
         if noteIsFrozen {
             let unfreeze = NSMenuItem(title: "Unfreeze Note", action: #selector(handleToggleFreezeMenu(_:)), keyEquivalent: "")
             unfreeze.target = self
@@ -156,7 +219,6 @@ final class DropAwareTextView: NSTextView {
             return menu
         }
 
-        // Top quick-insert actions above native Cut / Copy / Paste
         var idx = 0
         let insertImgItem = NSMenuItem(title: "Insert Image…", action: #selector(handleInsertImageMenu(_:)), keyEquivalent: "")
         insertImgItem.target = self
@@ -176,7 +238,6 @@ final class DropAwareTextView: NSTextView {
         menu.insertItem(checklistItem, at: idx); idx += 1
         menu.insertItem(NSMenuItem.separator(), at: idx)
 
-        // Note window & styling actions below native editing items
         menu.addItem(NSMenuItem.separator())
 
         let styleItem = NSMenuItem(title: "Style & Paper", action: nil, keyEquivalent: "")
@@ -184,12 +245,11 @@ final class DropAwareTextView: NSTextView {
         let styleMenu = NSMenu()
 
         let paperMenu = NSMenu()
-        let paperPresets: [(String, String?)] = [
+        for (name, hex) in [
             ("Global Default", nil), ("Yellow", "#FFF4D6"), ("White", "#F7F8FA"),
             ("Blue", "#EAF3FF"), ("Green", "#EAF5EC"), ("Pink", "#FCEAF1"),
             ("Lavender", "#F1ECFA"), ("Dark Glass", "#1F2228")
-        ]
-        for (name, hex) in paperPresets {
+        ] as [(String, String?)] {
             let item = NSMenuItem(title: name, action: #selector(handlePaperColorMenu(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = hex ?? ""
@@ -200,11 +260,10 @@ final class DropAwareTextView: NSTextView {
         styleMenu.addItem(paperRoot)
 
         let textColorMenu = NSMenu()
-        let colorPresets: [(String, String)] = [
+        for (name, hex) in [
             ("Charcoal", "#242424"), ("White", "#FFFFFF"), ("Blue", "#174EA6"),
             ("Red", "#A12622"), ("Green", "#28623A"), ("Purple", "#633B83"), ("Amber", "#B45309")
-        ]
-        for (name, hex) in colorPresets {
+        ] {
             let item = NSMenuItem(title: name, action: #selector(handleTextColorMenu(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = hex
@@ -257,6 +316,50 @@ final class DropAwareTextView: NSTextView {
         styleItem.submenu = styleMenu
         menu.addItem(styleItem)
 
+        // Focus Timer Submenu
+        let timerRoot = NSMenuItem(title: "Focus Timer", action: nil, keyEquivalent: "")
+        timerRoot.image = NSImage(systemSymbolName: "timer", accessibilityDescription: "Focus Timer")
+        let timerMenu = NSMenu()
+        for (title, secs) in [("5 Minutes", 300), ("15 Minutes", 900), ("25 Minutes (Pomodoro)", 1500), ("45 Minutes", 2700)] {
+            let item = NSMenuItem(title: title, action: #selector(handleStartTimerMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: secs)
+            timerMenu.addItem(item)
+        }
+        let customTimerItem = NSMenuItem(title: "Custom Timer…", action: #selector(handleCustomTimerMenu(_:)), keyEquivalent: "")
+        customTimerItem.target = self
+        timerMenu.addItem(customTimerItem)
+        if timerIsActive {
+            timerMenu.addItem(NSMenuItem.separator())
+            let pauseItem = NSMenuItem(title: timerIsPaused ? "Resume Timer" : "Pause Timer", action: #selector(handleToggleTimerPauseMenu(_:)), keyEquivalent: "")
+            pauseItem.target = self
+            timerMenu.addItem(pauseItem)
+            let stopItem = NSMenuItem(title: "Stop Timer", action: #selector(handleStopTimerMenu(_:)), keyEquivalent: "")
+            stopItem.target = self
+            timerMenu.addItem(stopItem)
+        }
+        timerRoot.submenu = timerMenu
+        menu.addItem(timerRoot)
+
+        // Edge-Docking Peek Submenu
+        let dockRoot = NSMenuItem(title: "Edge Peek Dock", action: nil, keyEquivalent: "")
+        dockRoot.image = NSImage(systemSymbolName: "rectangle.lefthalf.inset.filled.arrow.left", accessibilityDescription: "Edge Dock")
+        let dockMenu = NSMenu()
+        let dockL = NSMenuItem(title: "Dock to Left Edge", action: #selector(handleDockLeftMenu(_:)), keyEquivalent: "")
+        dockL.target = self; dockL.state = (noteDockedEdge == .left) ? .on : .off
+        dockMenu.addItem(dockL)
+        let dockR = NSMenuItem(title: "Dock to Right Edge", action: #selector(handleDockRightMenu(_:)), keyEquivalent: "")
+        dockR.target = self; dockR.state = (noteDockedEdge == .right) ? .on : .off
+        dockMenu.addItem(dockR)
+        if noteDockedEdge != nil {
+            dockMenu.addItem(NSMenuItem.separator())
+            let undock = NSMenuItem(title: "Undock Note", action: #selector(handleUndockMenu(_:)), keyEquivalent: "")
+            undock.target = self
+            dockMenu.addItem(undock)
+        }
+        dockRoot.submenu = dockMenu
+        menu.addItem(dockRoot)
+
         let pinItem = NSMenuItem(title: noteIsPinned ? "Unpin Note" : "Pin Above Other Apps", action: #selector(handleTogglePinMenu(_:)), keyEquivalent: "")
         pinItem.target = self
         pinItem.image = NSImage(systemSymbolName: noteIsPinned ? "pin.slash" : "pin", accessibilityDescription: "Pin")
@@ -292,10 +395,22 @@ final class DropAwareTextView: NSTextView {
         trashItem.target = self
         trashItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Move to Trash")
         menu.addItem(trashItem)
-
         return menu
     }
 
+    @objc private func handleInsertImageMenu(_ sender: Any?) { onInsertImageRequested?() }
+    @objc private func handlePasteImageMenu(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        let urls = NoteImageDrop.imageURLs(from: pb)
+        if !urls.isEmpty { onImageURLsDropped?(urls); return }
+        if let data = NoteImageDrop.imageData(from: pb) { onImageDataDropped?(data) }
+    }
+    @objc private func handleInsertChecklistMenu(_ sender: Any?) {
+        guard !noteIsFrozen else { return }
+        let prefix = (string.isEmpty || string.hasSuffix("\n")) ? "☐ " : "\n☐ "
+        insertText(prefix, replacementRange: selectedRange())
+        onTextMutated?(string)
+    }
     @objc private func handleTogglePinMenu(_ sender: Any?) { onTogglePin?() }
     @objc private func handleToggleCollapseMenu(_ sender: Any?) { onToggleCollapse?() }
     @objc private func handleToggleFreezeMenu(_ sender: Any?) { onToggleFreeze?() }
@@ -311,29 +426,13 @@ final class DropAwareTextView: NSTextView {
         if let hex = sender.representedObject as? String { onSetPaperColor?(hex.isEmpty ? nil : hex) }
     }
     @objc private func handlePhotoSizeMenu(_ sender: NSMenuItem) { if let n = sender.representedObject as? NSNumber { onSetPhotoSize?(n.doubleValue) } }
-
-    @objc private func handleInsertImageMenu(_ sender: Any?) {
-        onInsertImageRequested?()
-    }
-
-    @objc private func handlePasteImageMenu(_ sender: Any?) {
-        let pb = NSPasteboard.general
-        let urls = NoteImageDrop.imageURLs(from: pb)
-        if !urls.isEmpty {
-            onImageURLsDropped?(urls)
-            return
-        }
-        if let data = NoteImageDrop.imageData(from: pb) {
-            onImageDataDropped?(data)
-        }
-    }
-
-    @objc private func handleInsertChecklistMenu(_ sender: Any?) {
-        guard !noteIsFrozen else { return }
-        let prefix = (string.isEmpty || string.hasSuffix("\n")) ? "☐ " : "\n☐ "
-        insertText(prefix, replacementRange: selectedRange())
-        onTextMutated?(string)
-    }
+    @objc private func handleStartTimerMenu(_ sender: NSMenuItem) { if let n = sender.representedObject as? NSNumber { onStartTimer?(n.intValue) } }
+    @objc private func handleCustomTimerMenu(_ sender: Any?) { onCustomTimer?() }
+    @objc private func handleToggleTimerPauseMenu(_ sender: Any?) { onToggleTimerPause?() }
+    @objc private func handleStopTimerMenu(_ sender: Any?) { onStopTimer?() }
+    @objc private func handleDockLeftMenu(_ sender: Any?) { onDockLeft?() }
+    @objc private func handleDockRightMenu(_ sender: Any?) { onDockRight?() }
+    @objc private func handleUndockMenu(_ sender: Any?) { onUndock?() }
 
     override func mouseDown(with event: NSEvent) {
         if !noteIsFrozen && event.clickCount == 1 {
@@ -342,9 +441,7 @@ final class DropAwareTextView: NSTextView {
             let ns = string as NSString
             if charIndex < ns.length {
                 let lineRange = ns.lineRange(for: NSRange(location: charIndex, length: 0))
-                let offsetInLine = charIndex - lineRange.location
-                // Click on the checkbox prefix area (first 7 characters of line) toggles the checkbox
-                if offsetInLine <= 7,
+                if charIndex - lineRange.location <= 7,
                    let toggled = NoteChecklist.toggleCheckbox(in: string, atCharacterIndex: charIndex) {
                     string = toggled
                     setSelectedRange(NSRange(location: min(charIndex, (toggled as NSString).length), length: 0))
@@ -365,7 +462,6 @@ final class DropAwareTextView: NSTextView {
                 let line = ns.substring(with: lineRange).replacingOccurrences(of: "\n", with: "")
                 if let prefix = NoteChecklist.continuationPrefix(forLine: line) {
                     if line.trimmingCharacters(in: .whitespacesAndNewlines) == prefix.trimmingCharacters(in: .whitespacesAndNewlines) {
-                        // Empty checklist line: clear prefix instead of looping endlessly
                         replaceCharacters(in: lineRange, with: "\n")
                         onTextMutated?(string)
                         return
@@ -384,14 +480,8 @@ final class DropAwareTextView: NSTextView {
         guard !noteIsFrozen else { return }
         let pasteboard = NSPasteboard.general
         let urls = NoteImageDrop.imageURLs(from: pasteboard)
-        if !urls.isEmpty {
-            onImageURLsDropped?(urls)
-            return
-        }
-        if let data = NoteImageDrop.imageData(from: pasteboard) {
-            onImageDataDropped?(data)
-            return
-        }
+        if !urls.isEmpty { onImageURLsDropped?(urls); return }
+        if let data = NoteImageDrop.imageData(from: pasteboard) { onImageDataDropped?(data); return }
         super.paste(sender)
     }
 
@@ -406,9 +496,7 @@ final class DropAwareTextView: NSTextView {
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard !noteIsFrozen else { return [] }
-        if canImportImage(from: sender.draggingPasteboard) || hasImageFilePromises(in: sender.draggingPasteboard) {
-            return .copy
-        }
+        if canImportImage(from: sender.draggingPasteboard) || hasImageFilePromises(in: sender.draggingPasteboard) { return .copy }
         return super.draggingUpdated(sender)
     }
 
@@ -418,9 +506,7 @@ final class DropAwareTextView: NSTextView {
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if !noteIsFrozen && (canImportImage(from: sender.draggingPasteboard) || hasImageFilePromises(in: sender.draggingPasteboard)) {
-            return true
-        }
+        if !noteIsFrozen && (canImportImage(from: sender.draggingPasteboard) || hasImageFilePromises(in: sender.draggingPasteboard)) { return true }
         return super.prepareForDragOperation(sender)
     }
 
@@ -428,49 +514,32 @@ final class DropAwareTextView: NSTextView {
         onDragHighlightChanged?(false)
         guard !noteIsFrozen else { return false }
         let pasteboard = sender.draggingPasteboard
-
         let urls = NoteImageDrop.imageURLs(from: pasteboard)
-        if !urls.isEmpty {
-            onImageURLsDropped?(urls)
-            return true
-        }
+        if !urls.isEmpty { onImageURLsDropped?(urls); return true }
 
-        if let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
-           !receivers.isEmpty {
+        if let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver], !receivers.isEmpty {
             let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("Floats-Drop-\(UUID().uuidString)", isDirectory: true)
             try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
             for receiver in receivers {
                 receiver.receivePromisedFiles(atDestination: destDir, options: [:], operationQueue: filePromiseQueue) { [weak self] fileURL, error in
                     guard error == nil, let data = try? Data(contentsOf: fileURL), NSImage(data: data) != nil else { return }
-                    DispatchQueue.main.async {
-                        self?.onImageDataDropped?(data)
-                    }
+                    DispatchQueue.main.async { self?.onImageDataDropped?(data) }
                     try? FileManager.default.removeItem(at: fileURL)
                 }
             }
             return true
         }
-
-        if let data = NoteImageDrop.imageData(from: pasteboard) {
-            onImageDataDropped?(data)
-            return true
-        }
-
+        if let data = NoteImageDrop.imageData(from: pasteboard) { onImageDataDropped?(data); return true }
         return super.performDragOperation(sender)
     }
 
     private func canImportImage(from pasteboard: NSPasteboard) -> Bool {
-        !NoteImageDrop.imageURLs(from: pasteboard).isEmpty
-            || NoteImageDrop.imageData(from: pasteboard) != nil
+        !NoteImageDrop.imageURLs(from: pasteboard).isEmpty || NoteImageDrop.imageData(from: pasteboard) != nil
     }
 
     private func hasImageFilePromises(in pasteboard: NSPasteboard) -> Bool {
-        guard let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver] else {
-            return false
-        }
-        return receivers.contains { receiver in
-            receiver.fileTypes.contains { UTType($0)?.conforms(to: .image) == true }
-        }
+        guard let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver] else { return false }
+        return receivers.contains { $0.fileTypes.contains { UTType($0)?.conforms(to: .image) == true } }
     }
 }
 
@@ -483,6 +552,11 @@ private struct NoteTextEditor: NSViewRepresentable {
     let isPinned: Bool
     let isCollapsed: Bool
     let hasImages: Bool
+    let isLightPaper: Bool
+    let dockedEdge: NoteDockEdge?
+    let timerIsActive: Bool
+    let timerIsPaused: Bool
+    let enablesOwnScrolling: Bool
     let onImageURLsDropped: ([URL]) -> Void
     let onImageDataDropped: (Data) -> Void
     let onInsertImageRequested: () -> Void
@@ -500,6 +574,13 @@ private struct NoteTextEditor: NSViewRepresentable {
     let onSetTextColor: (String) -> Void
     let onSetPaperColor: (String?) -> Void
     let onSetPhotoSize: (Double) -> Void
+    let onStartTimer: (Int) -> Void
+    let onCustomTimer: () -> Void
+    let onToggleTimerPause: () -> Void
+    let onStopTimer: () -> Void
+    let onDockLeft: () -> Void
+    let onDockRight: () -> Void
+    let onUndock: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -518,29 +599,33 @@ private struct NoteTextEditor: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.textContainerInset = NSSize(width: 8, height: 6)
         textView.drawsBackground = false
         textView.backgroundColor = .clear
 
         let scrollView = NSScrollView()
         scrollView.drawsBackground = false
         scrollView.contentView.drawsBackground = false
-        scrollView.hasVerticalScroller = false
+        scrollView.hasVerticalScroller = enablesOwnScrolling
+        scrollView.autohidesScrollers = true
         scrollView.hasHorizontalScroller = false
-        scrollView.verticalScrollElasticity = .none
+        scrollView.verticalScrollElasticity = enablesOwnScrolling ? .automatic : .none
         scrollView.borderType = .noBorder
         scrollView.documentView = textView
-        update(textView, coordinator: context.coordinator)
+        update(textView, scrollView: scrollView, coordinator: context.coordinator)
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? DropAwareTextView else { return }
-        update(textView, coordinator: context.coordinator)
+        update(textView, scrollView: scrollView, coordinator: context.coordinator)
     }
 
-    private func update(_ textView: DropAwareTextView, coordinator: Coordinator) {
+    private func update(_ textView: DropAwareTextView, scrollView: NSScrollView, coordinator: Coordinator) {
+        scrollView.hasVerticalScroller = enablesOwnScrolling
+        scrollView.verticalScrollElasticity = enablesOwnScrolling ? .automatic : .none
+
         if !textView.hasMarkedText() && textView.string != text {
             let previousSelection = textView.selectedRange()
             textView.string = text
@@ -550,18 +635,28 @@ private struct NoteTextEditor: NSViewRepresentable {
             textView.setSelectedRange(NSRange(location: loc, length: selLen))
         }
         textView.noteIsFrozen = isFrozen
-        textView.isEditable = !isFrozen
-        textView.isSelectable = true
-        textView.importsGraphics = false
-        textView.font = NSFont(name: fontName, size: CGFloat(fontSize)) ?? .systemFont(ofSize: CGFloat(fontSize))
-        textView.textColor = NSColor(hex: textColorHex)
-        textView.insertionPointColor = NSColor(hex: textColorHex)
-        textView.onImageURLsDropped = { urls in coordinator.parent.onImageURLsDropped(urls) }
-        textView.onImageDataDropped = { data in coordinator.parent.onImageDataDropped(data) }
-        textView.onTextMutated = { newText in coordinator.parent.text = newText }
         textView.noteIsPinned = isPinned
         textView.noteIsCollapsed = isCollapsed
         textView.noteHasImages = hasImages
+        textView.noteDockedEdge = dockedEdge
+        textView.timerIsActive = timerIsActive
+        textView.timerIsPaused = timerIsPaused
+        textView.isEditable = !isFrozen
+        textView.isSelectable = true
+        let targetFont = NSFont(name: fontName, size: CGFloat(fontSize)) ?? .systemFont(ofSize: CGFloat(fontSize))
+        let targetColor = NSColor(hex: textColorHex)
+        let styleChanged = (textView.font != targetFont || textView.textColor != targetColor)
+        if styleChanged {
+            textView.font = targetFont
+            textView.textColor = targetColor
+            textView.insertionPointColor = targetColor
+        }
+        if styleChanged || !textView.string.isEmpty {
+            textView.applySmartInlineFormatting(baseFont: targetFont, baseColor: targetColor, isLightPaper: isLightPaper)
+        }
+        textView.onImageURLsDropped = { urls in coordinator.parent.onImageURLsDropped(urls) }
+        textView.onImageDataDropped = { data in coordinator.parent.onImageDataDropped(data) }
+        textView.onTextMutated = { newText in coordinator.parent.text = newText }
         textView.onInsertImageRequested = { coordinator.parent.onInsertImageRequested() }
         textView.onDragHighlightChanged = { highlighted in coordinator.parent.onDragHighlightChanged(highlighted) }
         textView.onTogglePin = { coordinator.parent.onTogglePin() }
@@ -577,6 +672,13 @@ private struct NoteTextEditor: NSViewRepresentable {
         textView.onSetTextColor = { c in coordinator.parent.onSetTextColor(c) }
         textView.onSetPaperColor = { p in coordinator.parent.onSetPaperColor(p) }
         textView.onSetPhotoSize = { r in coordinator.parent.onSetPhotoSize(r) }
+        textView.onStartTimer = { s in coordinator.parent.onStartTimer(s) }
+        textView.onCustomTimer = { coordinator.parent.onCustomTimer() }
+        textView.onToggleTimerPause = { coordinator.parent.onToggleTimerPause() }
+        textView.onStopTimer = { coordinator.parent.onStopTimer() }
+        textView.onDockLeft = { coordinator.parent.onDockLeft() }
+        textView.onDockRight = { coordinator.parent.onDockRight() }
+        textView.onUndock = { coordinator.parent.onUndock() }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -584,20 +686,16 @@ private struct NoteTextEditor: NSViewRepresentable {
         init(_ parent: NoteTextEditor) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
-            guard !parent.isFrozen,
-                  let textView = notification.object as? NSTextView else { return }
+            guard !parent.isFrozen, let textView = notification.object as? DropAwareTextView else { return }
+            let font = NSFont(name: parent.fontName, size: CGFloat(parent.fontSize)) ?? .systemFont(ofSize: CGFloat(parent.fontSize))
+            let color = NSColor(hex: parent.textColorHex)
+            textView.applySmartInlineFormatting(baseFont: font, baseColor: color, isLightPaper: parent.isLightPaper)
             parent.text = textView.string
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            if let url = link as? URL {
-                NSWorkspace.shared.open(url)
-                return true
-            }
-            if let str = link as? String, let url = URL(string: str) {
-                NSWorkspace.shared.open(url)
-                return true
-            }
+            if let url = link as? URL { NSWorkspace.shared.open(url); return true }
+            if let str = link as? String, let url = URL(string: str) { NSWorkspace.shared.open(url); return true }
             return false
         }
     }
@@ -620,25 +718,114 @@ private struct NoteWindowFreezeBehavior: NSViewRepresentable {
 
     final class WindowFreezeView: NSView {
         var isFrozen = false
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            applyFreezeState()
-        }
-
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); applyFreezeState() }
         func applyFreezeState() {
             guard let window else { return }
             window.isMovable = !isFrozen
             window.isMovableByWindowBackground = !isFrozen
-            if isFrozen {
-                window.styleMask.remove(.resizable)
-            } else {
-                window.styleMask.insert(.resizable)
-            }
+            if isFrozen { window.styleMask.remove(.resizable) } else { window.styleMask.insert(.resizable) }
             window.standardWindowButton(.closeButton)?.isEnabled = !isFrozen
         }
-
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+@MainActor
+final class NoteTimerState: ObservableObject {
+    @Published var totalSeconds: Int = 0
+    @Published var remainingSeconds: Int = 0
+    @Published var isRunning: Bool = false
+    @Published var isPaused: Bool = false
+    @Published var isFinished: Bool = false
+    @Published var glowBright: Bool = false
+
+    private var ticker: Timer?
+    private var pulseTicker: Timer?
+
+    var isActive: Bool { isRunning || isPaused || isFinished }
+    var progress: Double {
+        guard totalSeconds > 0 else { return 0 }
+        return Double(remainingSeconds) / Double(totalSeconds)
+    }
+    var formattedRemaining: String {
+        let mins = remainingSeconds / 60
+        let secs = remainingSeconds % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    func start(seconds: Int) {
+        stop()
+        guard seconds > 0 else { return }
+        totalSeconds = seconds
+        remainingSeconds = seconds
+        isRunning = true
+        isPaused = false
+        isFinished = false
+        startTicker()
+    }
+
+    func togglePause() {
+        guard isRunning || isPaused else { return }
+        if isPaused {
+            isPaused = false
+            isRunning = true
+            startTicker()
+        } else {
+            isPaused = true
+            isRunning = false
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
+
+    func stop() {
+        ticker?.invalidate()
+        ticker = nil
+        pulseTicker?.invalidate()
+        pulseTicker = nil
+        totalSeconds = 0
+        remainingSeconds = 0
+        isRunning = false
+        isPaused = false
+        isFinished = false
+        glowBright = false
+    }
+
+    func dismissGlow() {
+        stop()
+    }
+
+    private func startTicker() {
+        ticker?.invalidate()
+        ticker = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+                if self.remainingSeconds > 1 {
+                    self.remainingSeconds -= 1
+                } else {
+                    self.remainingSeconds = 0
+                    self.isRunning = false
+                    self.isFinished = true
+                    self.ticker?.invalidate()
+                    self.ticker = nil
+                    NSSound(named: NSSound.Name("Glass"))?.play()
+                    self.startGlowPulse()
+                }
+            }
+        }
+    }
+
+    private func startGlowPulse() {
+        pulseTicker?.invalidate()
+        glowBright = true
+        pulseTicker = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isFinished else { return }
+                withAnimation(.easeInOut(duration: 0.70)) {
+                    self.glowBright.toggle()
+                }
+            }
+        }
     }
 }
 
@@ -651,10 +838,14 @@ private final class NoteHoverState: ObservableObject {
 struct FloatNoteView: View {
     @ObservedObject var store: NoteStore
     @StateObject private var hoverState = NoteHoverState()
+    @StateObject private var timerState = NoteTimerState()
     let noteID: UUID
     let trashNote: () -> Void
     let duplicateNote: () -> Void
     let toggleCollapse: () -> Void
+    let dockNote: (NoteDockEdge) -> Void
+    let undockNote: () -> Void
+    let onPeekHoverChanged: (Bool) -> Void
     let openManager: () -> Void
     let exportNote: () -> Void
 
@@ -666,8 +857,14 @@ struct FloatNoteView: View {
     private var note: FloatNote { store.note(id: noteID) ?? FloatNote(id: noteID) }
     private var activeBgHex: String { note.backgroundHex ?? noteBackgroundHex }
     private var isLightPaper: Bool { NSColor.isLightHex(activeBgHex) }
-    private var adaptiveMutedColor: Color { isLightPaper ? Color.black.opacity(0.45) : Color.white.opacity(0.55) }
-    private var adaptiveIconColor: Color { isLightPaper ? Color.black.opacity(0.62) : Color.white.opacity(0.75) }
+    private var effectiveTextHex: String {
+        let inkIsLight = NSColor.isLightHex(note.colorHex)
+        if !isLightPaper && !inkIsLight { return "#F5F6F8" }
+        if isLightPaper && inkIsLight { return "#242424" }
+        return note.colorHex
+    }
+    private var adaptiveMutedColor: Color { isLightPaper ? Color.black.opacity(0.42) : Color.white.opacity(0.52) }
+
     private let fonts = ["Avenir Next", "Helvetica Neue", "Georgia", "Menlo", "Noteworthy", "SF Mono"]
     private let colors: [(String, String)] = [
         ("Charcoal", "#242424"), ("White", "#FFFFFF"), ("Blue", "#174EA6"),
@@ -682,78 +879,53 @@ struct FloatNoteView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Subtle auto-hiding hover header (always visible when collapsed)
             headerBar
 
             if !note.isCollapsed {
-                GeometryReader { viewport in
-                    let contentWidth = max(viewport.size.width - 16, 120)
-                    let imageMaxHeight = max(viewport.size.height * CGFloat(note.imageSizeRatio), 100)
-
-                    ScrollView(.vertical, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(note.imageFilenames, id: \.self) { filename in
-                                imageCard(filename, maxWidth: contentWidth, maxHeight: imageMaxHeight)
-                            }
-
-                            ZStack(alignment: .topLeading) {
-                                NoteTextEditor(
-                                    text: Binding(
-                                        get: { note.text },
-                                        set: { var changed = note; changed.text = $0; store.update(changed, debounce: true) }
-                                    ),
-                                    fontName: note.fontName,
-                                    fontSize: note.fontSize,
-                                    textColorHex: note.colorHex,
-                                    isFrozen: note.isFrozen,
-                                    isPinned: note.isPinned,
-                                    isCollapsed: note.isCollapsed,
-                                    hasImages: !note.imageFilenames.isEmpty,
-                                    onImageURLsDropped: importImageURLs,
-                                    onImageDataDropped: importImageData,
-                                    onInsertImageRequested: choosePhotos,
-                                    onDragHighlightChanged: { highlighted in
-                                        withAnimation(.easeInOut(duration: 0.12)) {
-                                            hoverState.isDropTargeted = highlighted
-                                        }
-                                    },
-                                    onTogglePin: { var c = note; c.isPinned.toggle(); store.update(c) },
-                                    onToggleCollapse: toggleCollapse,
-                                    onToggleFreeze: { var c = note; c.isFrozen.toggle(); store.update(c) },
-                                    onExportNote: exportNote,
-                                    onDuplicateNote: duplicateNote,
-                                    onOpenManager: openManager,
-                                    onTrashNote: trashNote,
-                                    onRemoveAllPhotos: { store.removeAllImages(from: noteID) },
-                                    onSetFont: { f in var c = note; c.fontName = f; store.update(c) },
-                                    onSetFontSize: { s in var c = note; c.fontSize = s; store.update(c) },
-                                    onSetTextColor: { hex in var c = note; c.colorHex = hex; store.update(c) },
-                                    onSetPaperColor: { hex in
-                                        var c = note
-                                        c.backgroundHex = hex
-                                        if hex == "#1F2228" && c.colorHex == "#242424" { c.colorHex = "#F5F6F8" }
-                                        store.update(c)
-                                    },
-                                    onSetPhotoSize: { r in var c = note; c.imageSizeRatio = r; store.update(c) }
-                                )
-                                if note.text.isEmpty {
-                                    Text(note.isFrozen ? "Frozen — unfreeze from the menu bar" : "Write a note…")
-                                        .font(.custom(note.fontName, size: note.fontSize))
-                                        .foregroundStyle(adaptiveMutedColor)
-                                        .padding(.horizontal, 10)
-                                        .padding(.top, 6)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .frame(height: editorHeight(width: contentWidth, availableHeight: viewport.size.height))
-
-
+                if note.imageFilenames.isEmpty {
+                    // Ultra-fast zero-overhead path: native NSScrollView handles scrolling directly (no per-keystroke CoreText height recalculation!)
+                    ZStack(alignment: .topLeading) {
+                        editorView(enablesOwnScrolling: true)
+                        if note.text.isEmpty {
+                            Text(note.isFrozen ? "Frozen — right-click to unfreeze" : "Write a note…")
+                                .font(.custom(note.fontName, size: note.fontSize))
+                                .foregroundStyle(adaptiveMutedColor)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 6)
+                                .allowsHitTesting(false)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
                     }
-                    .background(Color.clear)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 8)
+                } else {
+                    GeometryReader { viewport in
+                        let contentWidth = max(viewport.size.width - 16, 80)
+                        let imageMaxHeight = max(viewport.size.height * CGFloat(note.imageSizeRatio), 60)
+
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(note.imageFilenames, id: \.self) { filename in
+                                    imageCard(filename, maxWidth: contentWidth, maxHeight: imageMaxHeight)
+                                }
+
+                                ZStack(alignment: .topLeading) {
+                                    editorView(enablesOwnScrolling: false)
+                                    if note.text.isEmpty {
+                                        Text(note.isFrozen ? "Frozen — right-click to unfreeze" : "Write a note…")
+                                            .font(.custom(note.fontName, size: note.fontSize))
+                                            .foregroundStyle(adaptiveMutedColor)
+                                            .padding(.horizontal, 12)
+                                            .padding(.top, 6)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                                .frame(height: editorHeight(width: contentWidth))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
+                        }
+                    }
                 }
             }
         }
@@ -766,6 +938,15 @@ struct FloatNoteView: View {
                 }
                 RoundedRectangle(cornerRadius: noteCornerRadius, style: .continuous)
                     .fill(Color(hex: activeBgHex).opacity(noteOpacity))
+                // Subtle tactile top paper sheen
+                RoundedRectangle(cornerRadius: noteCornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(isLightPaper ? 0.20 : 0.06), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
             }
             .ignoresSafeArea()
         }
@@ -775,19 +956,33 @@ struct FloatNoteView: View {
                 .stroke(isLightPaper ? Color.black.opacity(0.14) : Color.white.opacity(0.16), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .ignoresSafeArea()
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.16)) {
-                hoverState.isHovering = hovering
+        .overlay {
+            if timerState.isFinished {
+                RoundedRectangle(cornerRadius: noteCornerRadius, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color(hex: "#FBBF24"), Color(hex: "#F97316"), Color(hex: "#FB7185")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: timerState.glowBright ? 3.8 : 2.0
+                    )
+                    .shadow(color: Color(hex: "#F59E0B").opacity(timerState.glowBright ? 0.95 : 0.35), radius: timerState.glowBright ? 16 : 6)
+                    .allowsHitTesting(false)
             }
         }
         .overlay {
             if hoverState.isDropTargeted && !note.isFrozen {
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: noteCornerRadius, style: .continuous)
                     .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
                     .padding(4)
                     .allowsHitTesting(false)
             }
+        }
+        .ignoresSafeArea()
+        .onHover { hovering in
+            hoverState.isHovering = hovering
+            onPeekHoverChanged(hovering)
         }
         .onDrop(of: [UTType.image, UTType.fileURL, UTType.png, UTType.jpeg, UTType.tiff, UTType.heic], isTargeted: $hoverState.isDropTargeted, perform: handleDrop)
         .onPasteCommand(of: [.image, .fileURL], perform: importImages)
@@ -796,8 +991,7 @@ struct FloatNoteView: View {
                 Button("Insert Image…", systemImage: "photo.badge.plus", action: choosePhotos)
                 Button("Insert Checklist Item", systemImage: "checklist") {
                     var changed = note
-                    let prefix = changed.text.isEmpty || changed.text.hasSuffix("\n") ? "☐ " : "\n☐ "
-                    changed.text += prefix
+                    changed.text += (changed.text.isEmpty || changed.text.hasSuffix("\n")) ? "☐ " : "\n☐ "
                     store.update(changed)
                 }
                 Divider()
@@ -805,96 +999,187 @@ struct FloatNoteView: View {
                 Button(note.isPinned ? "Unpin Note" : "Pin Above Other Apps", systemImage: note.isPinned ? "pin.slash" : "pin") {
                     var changed = note; changed.isPinned.toggle(); store.update(changed)
                 }
-                if !note.imageFilenames.isEmpty {
-                    Menu("Photo Size") {
-                        Button("Small (40%)") { var c = note; c.imageSizeRatio = 0.40; store.update(c) }
-                        Button("Medium (60%)") { var c = note; c.imageSizeRatio = 0.60; store.update(c) }
-                        Button("Large (76%)") { var c = note; c.imageSizeRatio = 0.76; store.update(c) }
-                        Button("Fit Note (90%)") { var c = note; c.imageSizeRatio = 0.90; store.update(c) }
+                Menu("Style & Paper") {
+                    Menu("Paper Color") {
+                        ForEach(paperColors, id: \.0) { p in
+                            Button(p.0) {
+                                var c = note; c.backgroundHex = p.1
+                                if p.1 == "#1F2228" && c.colorHex == "#242424" { c.colorHex = "#F5F6F8" }
+                                store.update(c)
+                            }
+                        }
                     }
-                }
-                Divider()
-                Menu("Font") {
-                    ForEach(fonts, id: \.self) { font in
-                        Button(font) { var changed = note; changed.fontName = font; store.update(changed) }
+                    Menu("Text Color") {
+                        ForEach(colors, id: \.0) { c in
+                            Button(c.0) { var changed = note; changed.colorHex = c.1; store.update(changed) }
+                        }
                     }
-                }
-                Menu("Text Color") {
-                    ForEach(colors, id: \.0) { color in
-                        Button(color.0) { var changed = note; changed.colorHex = color.1; store.update(changed) }
+                    Menu("Font") {
+                        ForEach(fonts, id: \.self) { f in
+                            Button(f) { var changed = note; changed.fontName = f; store.update(changed) }
+                        }
                     }
-                }
-                Menu("Paper Color") {
-                    ForEach(paperColors, id: \.0) { p in
-                        Button(p.0) {
-                            var changed = note
-                            changed.backgroundHex = p.1
-                            if p.1 == "#1F2228" && changed.colorHex == "#242424" { changed.colorHex = "#F5F6F8" }
-                            store.update(changed)
+                    Menu("Font Size") {
+                        ForEach(sizes, id: \.self) { s in
+                            Button("\(Int(s)) pt") { var changed = note; changed.fontSize = s; store.update(changed) }
                         }
                     }
                 }
-                Menu("Font Size") {
-                    ForEach(sizes, id: \.self) { size in
-                        Button("\(Int(size)) pt") { var changed = note; changed.fontSize = size; store.update(changed) }
-                    }
-                }
                 Divider()
-                Button("Freeze Note", systemImage: "snowflake") {
-                    var changed = note; changed.isFrozen = true; store.update(changed)
-                }
+                Button("Freeze Note", systemImage: "snowflake") { var c = note; c.isFrozen = true; store.update(c) }
                 Button("Duplicate Note", systemImage: "plus.square.on.square", action: duplicateNote)
                 Button("Export… (PDF / PNG / JPEG)", systemImage: "square.and.arrow.up", action: exportNote)
                 Button("Notes Manager…", systemImage: "sidebar.left", action: openManager)
                 Divider()
                 if !note.imageFilenames.isEmpty {
-                    Button("Remove All Photos", systemImage: "photo.badge.minus") {
-                        store.removeAllImages(from: noteID)
-                    }
+                    Button("Remove All Photos", systemImage: "photo.badge.minus") { store.removeAllImages(from: noteID) }
                 }
                 Button("Move to Trash", role: .destructive, action: trashNote)
             } else {
-                Button("Unfreeze Note", systemImage: "lock.open") {
-                    var changed = note; changed.isFrozen = false; store.update(changed)
-                }
+                Button("Unfreeze Note", systemImage: "lock.open") { var c = note; c.isFrozen = false; store.update(c) }
             }
         }
         .background(NoteWindowFreezeBehavior(isFrozen: note.isFrozen))
-        .frame(minWidth: note.isCollapsed ? 240 : 290, minHeight: note.isCollapsed ? 38 : 230)
+        .frame(minWidth: 150, minHeight: note.isCollapsed ? 36 : 84)
+    }
+
+    private func editorView(enablesOwnScrolling: Bool) -> some View {
+        NoteTextEditor(
+            text: Binding(
+                get: { note.text },
+                set: { var changed = note; changed.text = $0; store.update(changed, debounce: true) }
+            ),
+            fontName: note.fontName,
+            fontSize: note.fontSize,
+            textColorHex: effectiveTextHex,
+            isFrozen: note.isFrozen,
+            isPinned: note.isPinned,
+            isCollapsed: note.isCollapsed,
+            hasImages: !note.imageFilenames.isEmpty,
+            isLightPaper: isLightPaper,
+            dockedEdge: note.dockedEdge,
+            timerIsActive: timerState.isActive,
+            timerIsPaused: timerState.isPaused,
+            enablesOwnScrolling: enablesOwnScrolling,
+            onImageURLsDropped: importImageURLs,
+            onImageDataDropped: importImageData,
+            onInsertImageRequested: choosePhotos,
+            onDragHighlightChanged: { highlighted in
+                withAnimation(.easeInOut(duration: 0.12)) { hoverState.isDropTargeted = highlighted }
+            },
+            onTogglePin: { var c = note; c.isPinned.toggle(); store.update(c) },
+            onToggleCollapse: toggleCollapse,
+            onToggleFreeze: { var c = note; c.isFrozen.toggle(); store.update(c) },
+            onExportNote: exportNote,
+            onDuplicateNote: duplicateNote,
+            onOpenManager: openManager,
+            onTrashNote: trashNote,
+            onRemoveAllPhotos: { store.removeAllImages(from: noteID) },
+            onSetFont: { f in var c = note; c.fontName = f; store.update(c) },
+            onSetFontSize: { s in var c = note; c.fontSize = s; store.update(c) },
+            onSetTextColor: { hex in var c = note; c.colorHex = hex; store.update(c) },
+            onSetPaperColor: { hex in
+                var c = note
+                c.backgroundHex = hex
+                if hex == "#1F2228" && c.colorHex == "#242424" { c.colorHex = "#F5F6F8" }
+                store.update(c)
+            },
+            onSetPhotoSize: { r in var c = note; c.imageSizeRatio = r; store.update(c) },
+            onStartTimer: { secs in timerState.start(seconds: secs) },
+            onCustomTimer: promptCustomTimer,
+            onToggleTimerPause: { timerState.togglePause() },
+            onStopTimer: { timerState.stop() },
+            onDockLeft: { dockNote(.left) },
+            onDockRight: { dockNote(.right) },
+            onUndock: undockNote
+        )
     }
 
     private var headerBar: some View {
-        HStack(spacing: 6) {
-            Spacer().frame(width: 62)
-
-            if note.isCollapsed {
-                Text(note.title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(hex: note.colorHex).opacity(0.9))
-                    .lineLimit(1)
+        VStack(spacing: 0) {
+            if timerState.isActive {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.primary.opacity(0.08))
+                        Rectangle()
+                            .fill(
+                                LinearGradient(
+                                    colors: timerState.isFinished
+                                        ? [Color(hex: "#FBBF24"), Color(hex: "#FB7185")]
+                                        : [Color(hex: "#38BDF8"), Color(hex: "#F59E0B")],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: timerState.isFinished ? geo.size.width : max(geo.size.width * timerState.progress, 0))
+                            .shadow(color: Color(hex: "#F59E0B").opacity(0.75), radius: 5)
+                            .animation(.linear(duration: 0.9), value: timerState.remainingSeconds)
+                    }
+                }
+                .frame(height: 3)
             }
 
-            Spacer()
+            HStack(spacing: 6) {
+                Spacer().frame(width: 62)
+                if note.isCollapsed {
+                    Text(note.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(hex: effectiveTextHex).opacity(0.9))
+                        .lineLimit(1)
+                }
+                Spacer()
+
+                if timerState.isFinished {
+                    Button {
+                        timerState.dismissGlow()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bell.fill").font(.system(size: 9))
+                            Text("Time's Up").font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color(hex: "#F97316")))
+                        .shadow(color: Color(hex: "#F59E0B").opacity(0.8), radius: 6)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 10)
+                } else if timerState.isRunning || timerState.isPaused {
+                    Button {
+                        timerState.togglePause()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: timerState.isPaused ? "play.fill" : "timer")
+                                .font(.system(size: 9))
+                            Text(timerState.formattedRemaining)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(Color(hex: effectiveTextHex).opacity(0.85))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(isLightPaper ? Color.black.opacity(0.08) : Color.white.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(timerState.isPaused ? "Click to resume timer" : "Click to pause timer")
+                    .padding(.trailing, 10)
+                }
+            }
+            .frame(height: 28)
         }
-        .frame(height: 30)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             if !note.isFrozen { toggleCollapse() }
         }
     }
 
-    private func editorHeight(width: CGFloat, availableHeight: CGFloat) -> CGFloat {
+    private func editorHeight(width: CGFloat) -> CGFloat {
         let font = NSFont(name: note.fontName, size: CGFloat(note.fontSize)) ?? .systemFont(ofSize: CGFloat(note.fontSize))
         let sample = note.text.isEmpty ? " " : note.text + "\n"
         let attrString = NSAttributedString(string: sample, attributes: [.font: font])
         let framesetter = CTFramesetterCreateWithAttributedString(attrString as CFAttributedString)
-        let targetSize = CGSize(width: max(width - 16, 80), height: CGFloat.greatestFiniteMagnitude)
-        let fitSize = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRangeMake(0, 0), nil, targetSize, nil)
-        let calculated = ceil(fitSize.height) + 24
-        if note.imageFilenames.isEmpty {
-            return max(max(100, availableHeight - 40), calculated)
-        }
-        return max(56, calculated)
+        let fitSize = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRangeMake(0, 0), nil, CGSize(width: max(width - 16, 80), height: .greatestFiniteMagnitude), nil)
+        return max(64, ceil(fitSize.height) + 24)
     }
 
     @ViewBuilder
@@ -904,13 +1189,11 @@ struct FloatNoteView: View {
                 .resizable()
                 .scaledToFit()
                 .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .frame(maxWidth: .infinity)
                 .overlay(alignment: .topTrailing) {
                     if !note.isFrozen && hoverState.isHovering {
-                        Button {
-                            store.removeImage(filename, from: noteID)
-                        } label: {
+                        Button { store.removeImage(filename, from: noteID) } label: {
                             Image(systemName: "xmark")
                                 .font(.caption.weight(.bold))
                                 .padding(7)
@@ -918,11 +1201,28 @@ struct FloatNoteView: View {
                         }
                         .buttonStyle(.plain)
                         .padding(8)
-                        .accessibilityLabel("Remove photo")
                     }
                 }
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2, perform: choosePhotos)
+        }
+    }
+
+    @MainActor
+    private func promptCustomTimer() {
+        activateFloatsApp()
+        let alert = NSAlert()
+        alert.messageText = "Start Focus Timer"
+        alert.informativeText = "Enter minutes (e.g. 10) or seconds with 's' (e.g. 15s):"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        field.stringValue = "10"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw.hasSuffix("s"), let s = Int(raw.dropLast()), s > 0 {
+            timerState.start(seconds: s)
+        } else if let mins = Int(raw), mins > 0 {
+            timerState.start(seconds: mins * 60)
         }
     }
 
@@ -931,8 +1231,8 @@ struct FloatNoteView: View {
         guard !note.isFrozen else { return }
         activateFloatsApp()
         let panel = NSOpenPanel()
-        panel.title = "Add Photos to Note"
-        panel.prompt = "Add Photos"
+        panel.title = "Insert Image into Note"
+        panel.prompt = "Insert Image"
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
@@ -975,14 +1275,22 @@ struct FloatNoteView: View {
 
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(fileURLType) {
-                loadFileURL(from: provider, store: noteStore, noteID: targetNoteID, typeIdentifier: fileURLType)
+                provider.loadFileRepresentation(forTypeIdentifier: fileURLType) { url, _ in
+                    if let url, let data = try? Data(contentsOf: url), NSImage(data: data) != nil {
+                        Task { @MainActor in _ = noteStore.attachImageData(data, to: targetNoteID) }
+                        return
+                    }
+                    provider.loadItem(forTypeIdentifier: fileURLType, options: nil) { item, _ in
+                        guard let url = NoteImageDrop.fileURL(from: item) else { return }
+                        let hasAccess = url.startAccessingSecurityScopedResource()
+                        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+                        guard let data = try? Data(contentsOf: url), NSImage(data: data) != nil else { return }
+                        Task { @MainActor in _ = noteStore.attachImageData(data, to: targetNoteID) }
+                    }
+                }
                 continue
             }
-
-            let concreteImageType = provider.registeredTypeIdentifiers.first {
-                UTType($0)?.conforms(to: .image) == true
-            }
-            if let concreteImageType {
+            if let concreteImageType = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) {
                 provider.loadDataRepresentation(forTypeIdentifier: concreteImageType) { data, _ in
                     guard let data, NSImage(data: data) != nil else { return }
                     Task { @MainActor in _ = noteStore.attachImageData(data, to: targetNoteID) }
@@ -990,49 +1298,22 @@ struct FloatNoteView: View {
             }
         }
     }
-
-    private func loadFileURL(from provider: NSItemProvider, store noteStore: NoteStore, noteID: UUID, typeIdentifier: String) {
-        provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
-            if let url, let data = try? Data(contentsOf: url), NSImage(data: data) != nil {
-                Task { @MainActor in _ = noteStore.attachImageData(data, to: noteID) }
-                return
-            }
-
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                guard let url = NoteImageDrop.fileURL(from: item) else { return }
-                let hasAccess = url.startAccessingSecurityScopedResource()
-                defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
-                guard let data = try? Data(contentsOf: url), NSImage(data: data) != nil else { return }
-                Task { @MainActor in _ = noteStore.attachImageData(data, to: noteID) }
-            }
-        }
-    }
 }
 
-// MARK: - Consolidated Export Dialog (PDF / PNG / JPEG)
+// MARK: - Consolidated Export Dialog (PDF / PNG / JPEG) & JSON Backup
 @MainActor
 private final class ExportFormatPickerDelegate: NSObject {
     weak var savePanel: NSSavePanel?
     let baseName: String
-    var selectedFormatIndex = 0 // 0: PDF, 1: PNG, 2: JPEG
-
-    init(savePanel: NSSavePanel, baseName: String) {
-        self.savePanel = savePanel
-        self.baseName = baseName
-    }
+    var selectedFormatIndex = 0
+    init(savePanel: NSSavePanel, baseName: String) { self.savePanel = savePanel; self.baseName = baseName }
 
     @objc func formatChanged(_ sender: NSPopUpButton) {
         selectedFormatIndex = sender.indexOfSelectedItem
         switch selectedFormatIndex {
-        case 0:
-            savePanel?.allowedContentTypes = [.pdf]
-            savePanel?.nameFieldStringValue = "\(baseName).pdf"
-        case 1:
-            savePanel?.allowedContentTypes = [.png]
-            savePanel?.nameFieldStringValue = "\(baseName).png"
-        default:
-            savePanel?.allowedContentTypes = [.jpeg]
-            savePanel?.nameFieldStringValue = "\(baseName).jpg"
+        case 0: savePanel?.allowedContentTypes = [.pdf]; savePanel?.nameFieldStringValue = "\(baseName).pdf"
+        case 1: savePanel?.allowedContentTypes = [.png]; savePanel?.nameFieldStringValue = "\(baseName).png"
+        default: savePanel?.allowedContentTypes = [.jpeg]; savePanel?.nameFieldStringValue = "\(baseName).jpg"
         }
     }
 }
@@ -1062,12 +1343,9 @@ func exportNoteWithFormatPicker(_ note: FloatNote, window: NSWindow?, store: Not
 
     guard panel.runModal() == .OK, let url = panel.url else { return }
     switch delegate.selectedFormatIndex {
-    case 0:
-        writeNotesAsPDF([note], to: url, store: store)
-    case 1:
-        writeNoteAsImage(note, window: window, to: url, asJPEG: false)
-    default:
-        writeNoteAsImage(note, window: window, to: url, asJPEG: true)
+    case 0: writeNotesAsPDF([note], to: url, store: store)
+    case 1: writeNoteAsImage(note, window: window, to: url, asJPEG: false)
+    default: writeNoteAsImage(note, window: window, to: url, asJPEG: true)
     }
 }
 
@@ -1082,26 +1360,15 @@ private func writeNoteAsImage(_ note: FloatNote, window: NSWindow?, to url: URL,
         fallback.layoutSubtreeIfNeeded()
         view = fallback
     }
-
     let bounds = view.bounds
     guard bounds.width > 0, bounds.height > 0,
           let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return }
     view.cacheDisplay(in: bounds, to: rep)
-
-    let data: Data? = asJPEG
+    let data = asJPEG
         ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.90])
         : rep.representation(using: .png, properties: [:])
-
     guard let data else { return }
-    do {
-        try data.write(to: url, options: .atomic)
-    } catch {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Could Not Save Image"
-        alert.informativeText = error.localizedDescription
-        alert.runModal()
-    }
+    try? data.write(to: url, options: .atomic)
 }
 
 @MainActor
@@ -1114,15 +1381,7 @@ func exportJSONBackupPanel(store: NoteStore) {
     panel.nameFieldStringValue = "Floats-Backup-\(fmt.string(from: Date())).json"
     panel.title = "Export JSON Backup"
     guard panel.runModal() == .OK, let url = panel.url else { return }
-    do {
-        try store.exportJSONBackup(to: url)
-    } catch {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Backup Export Failed"
-        alert.informativeText = error.localizedDescription
-        alert.runModal()
-    }
+    try? store.exportJSONBackup(to: url)
 }
 
 @MainActor
@@ -1133,33 +1392,22 @@ func importJSONBackupPanel(store: NoteStore, onImported: () -> Void) {
     panel.prompt = "Choose Backup"
     panel.allowedContentTypes = [.json]
     panel.allowsMultipleSelection = false
-    panel.canChooseDirectories = false
     guard panel.runModal() == .OK, let url = panel.url else { return }
 
     let alert = NSAlert()
-    alert.alertStyle = .informational
     alert.messageText = "How would you like to restore this backup?"
-    alert.informativeText = "Merge adds backup notes alongside your current notes. Replace overwrites your current active notes."
+    alert.informativeText = "Merge adds backup notes alongside your current notes. Replace overwrites active notes."
     alert.addButton(withTitle: "Merge Notes")
     alert.addButton(withTitle: "Replace All Notes")
     alert.addButton(withTitle: "Cancel")
     let choice = alert.runModal()
     guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
-    let replace = (choice == .alertSecondButtonReturn)
-
-    do {
-        let count = try store.importJSONBackup(from: url, replaceExisting: replace)
+    if let count = try? store.importJSONBackup(from: url, replaceExisting: choice == .alertSecondButtonReturn) {
         onImported()
         let done = NSAlert()
         done.messageText = "Backup Restored"
-        done.informativeText = "Restored \(count) note(s) from \(url.lastPathComponent)."
+        done.informativeText = "Restored \(count) note(s)."
         done.runModal()
-    } catch {
-        let err = NSAlert()
-        err.alertStyle = .warning
-        err.messageText = "Could Not Restore Backup"
-        err.informativeText = error.localizedDescription
-        err.runModal()
     }
 }
 
@@ -1167,54 +1415,38 @@ func importJSONBackupPanel(store: NoteStore, onImported: () -> Void) {
 private func writeNotesAsPDF(_ notes: [FloatNote], to url: URL, store: NoteStore) {
     guard !notes.isEmpty else { return }
     let document = PDFDocument()
-    let pageWidth: CGFloat = 612
-    let pageHeight: CGFloat = 792
-    let marginX: CGFloat = 42
-    let marginY: CGFloat = 48
-    let contentWidth = pageWidth - (marginX * 2)
-    let contentHeight = pageHeight - (marginY * 2)
+    let pageWidth: CGFloat = 612, pageHeight: CGFloat = 792, marginX: CGFloat = 42, marginY: CGFloat = 48
+    let contentWidth = pageWidth - marginX * 2, contentHeight = pageHeight - marginY * 2
 
     for note in notes {
-        let trimmed = note.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
+        if !note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let font = NSFont(name: note.fontName, size: CGFloat(note.fontSize)) ?? .systemFont(ofSize: CGFloat(note.fontSize))
-            let textStorage = NSTextStorage(string: note.text, attributes: [
-                .font: font,
-                .foregroundColor: NSColor(hex: note.colorHex)
-            ])
+            let textStorage = NSTextStorage(string: note.text, attributes: [.font: font, .foregroundColor: NSColor(hex: note.colorHex)])
             let layoutManager = NSLayoutManager()
             textStorage.addLayoutManager(layoutManager)
-
             var glyphIndex = 0
             while glyphIndex < layoutManager.numberOfGlyphs {
                 let textContainer = NSTextContainer(size: NSSize(width: contentWidth, height: contentHeight))
                 textContainer.lineFragmentPadding = 0
                 layoutManager.addTextContainer(textContainer)
-
                 let glyphRange = layoutManager.glyphRange(for: textContainer)
                 guard glyphRange.length > 0 else { break }
-
                 let pageData = NSMutableData()
                 if let consumer = CGDataConsumer(data: pageData as CFMutableData) {
                     var mediaBox = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
                     if let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) {
                         pdfCtx.beginPage(mediaBox: &mediaBox)
-                        let nsCtx = NSGraphicsContext(cgContext: pdfCtx, flipped: false)
                         NSGraphicsContext.saveGraphicsState()
-                        NSGraphicsContext.current = nsCtx
-
+                        NSGraphicsContext.current = NSGraphicsContext(cgContext: pdfCtx, flipped: false)
                         pdfCtx.saveGState()
                         pdfCtx.translateBy(x: marginX, y: pageHeight - marginY)
                         pdfCtx.scaleBy(x: 1.0, y: -1.0)
                         layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: .zero)
                         pdfCtx.restoreGState()
-
                         NSGraphicsContext.restoreGraphicsState()
                         pdfCtx.endPage()
                         pdfCtx.closePDF()
-
-                        if let tempDoc = PDFDocument(data: pageData as Data),
-                           let page = tempDoc.page(at: 0) {
+                        if let page = PDFDocument(data: pageData as Data)?.page(at: 0) {
                             document.insert(page, at: document.pageCount)
                         }
                         glyphIndex = NSMaxRange(glyphRange)
@@ -1224,66 +1456,12 @@ private func writeNotesAsPDF(_ notes: [FloatNote], to url: URL, store: NoteStore
                 break
             }
         }
-
         for filename in note.imageFilenames {
-            guard let image = store.image(for: filename) else { continue }
-            let pageData = NSMutableData()
-            if let consumer = CGDataConsumer(data: pageData as CFMutableData) {
-                var mediaBox = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
-                if let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) {
-                    pdfCtx.beginPage(mediaBox: &mediaBox)
-                    let imgSize = image.size
-                    if imgSize.width > 0 && imgSize.height > 0 {
-                        let scale = min(contentWidth / imgSize.width, contentHeight / imgSize.height, 1.0)
-                        let renderWidth = imgSize.width * scale
-                        let renderHeight = imgSize.height * scale
-                        let renderX = marginX + (contentWidth - renderWidth) / 2
-                        let renderY = marginY + (contentHeight - renderHeight) / 2
-                        let renderRect = CGRect(x: renderX, y: renderY, width: renderWidth, height: renderHeight)
-
-                        let nsCtx = NSGraphicsContext(cgContext: pdfCtx, flipped: false)
-                        NSGraphicsContext.saveGraphicsState()
-                        NSGraphicsContext.current = nsCtx
-                        image.draw(in: renderRect)
-                        NSGraphicsContext.restoreGraphicsState()
-                    }
-                    pdfCtx.endPage()
-                    pdfCtx.closePDF()
-                    if let tempDoc = PDFDocument(data: pageData as Data),
-                       let page = tempDoc.page(at: 0) {
-                        document.insert(page, at: document.pageCount)
-                        continue
-                    }
-                }
-            }
-            if let fallbackPage = PDFPage(image: image) {
-                document.insert(fallbackPage, at: document.pageCount)
-            }
-        }
-
-        if document.pageCount == 0 {
-            let pageData = NSMutableData()
-            if let consumer = CGDataConsumer(data: pageData as CFMutableData) {
-                var mediaBox = CGRect(x: 0, y: 0, width: pageWidth, height: pageHeight)
-                if let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) {
-                    pdfCtx.beginPage(mediaBox: &mediaBox)
-                    pdfCtx.endPage()
-                    pdfCtx.closePDF()
-                    if let tempDoc = PDFDocument(data: pageData as Data),
-                       let page = tempDoc.page(at: 0) {
-                        document.insert(page, at: document.pageCount)
-                    }
-                }
+            if let image = store.image(for: filename), let page = PDFPage(image: image) {
+                document.insert(page, at: document.pageCount)
             }
         }
     }
-
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    if !document.write(to: url) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Could Not Save PDF"
-        alert.informativeText = "Floats couldn’t write the PDF to \(url.lastPathComponent). Choose another folder and try again."
-        alert.runModal()
-    }
+    _ = document.write(to: url)
 }

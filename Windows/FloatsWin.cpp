@@ -1,7 +1,9 @@
-// Floats 2.1 for Windows (Native Win32 + GDI+ + DWM, 64-bit)
-// Minimal floating sticky notes with images, checklists, pin, collapse, freeze,
-// system tray window selector, Ctrl+Shift+N global hotkey, Launch at Login,
-// PNG export, and local %APPDATA%\Floats\notes.json persistence.
+// Floats 2.2 for Windows (Native Win32 + GDI+ + DWM, 64-bit, Heavily Optimized)
+// Features: double-buffered flicker-free rendering, compact 150x84 free resizing,
+// glowing Focus Timer (5m/15m/25m/45m + pulsing border glow), Edge-Docking Peek tabs,
+// drag-and-drop + right-click Insert Image, clickable checklists, Pin/Collapse/Freeze/Duplicate,
+// System Tray open-window counter & switcher, Ctrl+Shift+N global hotkey, Launch at Login,
+// PNG/Text export, and local %APPDATA%\Floats\notes.json persistence.
 
 #ifndef UNICODE
 #define UNICODE
@@ -44,12 +46,15 @@ static const wchar_t* kNoteClass = L"FloatsNoteWindowClass";
 static const wchar_t* kTrayClass = L"FloatsTrayHostClass";
 static const UINT WM_TRAYICON = WM_APP + 10;
 static const int kHotKeyNewNote = 1001;
-static const int kTitleBarHeight = 32;
+static const int kTitleBarHeight = 30;
 static const int kCollapsedHeight = 36;
 static const int kEditControlID = 2001;
 static const UINT_PTR kSaveTimerID = 3001;
+static const UINT_PTR kFocusTimerID = 3002;
+static const UINT_PTR kGlowPulseTimerID = 3003;
+static const UINT_PTR kEdgeSnapTimerID = 3004;
+static const UINT_PTR kPeekRetractTimerID = 3005;
 
-// Menu command IDs
 enum : UINT {
     IDM_NEW_NOTE = 4001,
     IDM_SHOW_ALL,
@@ -62,6 +67,14 @@ enum : UINT {
     IDM_NOTE_INSERT_IMAGE = 4100,
     IDM_NOTE_REMOVE_IMAGE,
     IDM_NOTE_CHECKLIST,
+    IDM_NOTE_TIMER_5,
+    IDM_NOTE_TIMER_15,
+    IDM_NOTE_TIMER_25,
+    IDM_NOTE_TIMER_45,
+    IDM_NOTE_TIMER_STOP,
+    IDM_NOTE_DOCK_LEFT,
+    IDM_NOTE_DOCK_RIGHT,
+    IDM_NOTE_UNDOCK,
     IDM_NOTE_PIN,
     IDM_NOTE_COLLAPSE,
     IDM_NOTE_FREEZE,
@@ -81,27 +94,26 @@ enum : UINT {
 struct ColorPreset {
     const wchar_t* name;
     COLORREF rgb;
-    const char* hex;
 };
 
 static const ColorPreset kPaperPresets[] = {
-    { L"Yellow",     RGB(0xFF, 0xF4, 0xD6), "#FFF4D6" },
-    { L"White",      RGB(0xF7, 0xF8, 0xFA), "#F7F8FA" },
-    { L"Blue",       RGB(0xEA, 0xF3, 0xFF), "#EAF3FF" },
-    { L"Green",      RGB(0xEA, 0xF5, 0xEC), "#EAF5EC" },
-    { L"Pink",       RGB(0xFC, 0xEA, 0xF1), "#FCEAF1" },
-    { L"Lavender",   RGB(0xF1, 0xEC, 0xFA), "#F1ECFA" },
-    { L"Dark Glass", RGB(0x1F, 0x22, 0x28), "#1F2228" }
+    { L"Yellow",     RGB(0xFF, 0xF4, 0xD6) },
+    { L"White",      RGB(0xF7, 0xF8, 0xFA) },
+    { L"Blue",       RGB(0xEA, 0xF3, 0xFF) },
+    { L"Green",      RGB(0xEA, 0xF5, 0xEC) },
+    { L"Pink",       RGB(0xFC, 0xEA, 0xF1) },
+    { L"Lavender",   RGB(0xF1, 0xEC, 0xFA) },
+    { L"Dark Glass", RGB(0x1F, 0x22, 0x28) }
 };
 
 static const ColorPreset kInkPresets[] = {
-    { L"Charcoal", RGB(0x24, 0x24, 0x24), "#242424" },
-    { L"White",    RGB(0xF5, 0xF6, 0xF8), "#F5F6F8" },
-    { L"Blue",     RGB(0x17, 0x4E, 0xA6), "#174EA6" },
-    { L"Red",      RGB(0xA1, 0x26, 0x22), "#A12622" },
-    { L"Green",    RGB(0x28, 0x62, 0x3A), "#28623A" },
-    { L"Purple",   RGB(0x63, 0x3B, 0x83), "#633B83" },
-    { L"Amber",    RGB(0xB4, 0x53, 0x09), "#B45309" }
+    { L"Charcoal", RGB(0x24, 0x24, 0x24) },
+    { L"White",    RGB(0xF5, 0xF6, 0xF8) },
+    { L"Blue",     RGB(0x17, 0x4E, 0xA6) },
+    { L"Red",      RGB(0xA1, 0x26, 0x22) },
+    { L"Green",    RGB(0x28, 0x62, 0x3A) },
+    { L"Purple",   RGB(0x63, 0x3B, 0x83) },
+    { L"Amber",    RGB(0xB4, 0x53, 0x09) }
 };
 
 static const wchar_t* kFontPresets[] = {
@@ -122,11 +134,12 @@ struct NoteItem {
     bool isFrozen = false;
     bool isCollapsed = false;
     bool isVisible = true;
+    int dockedEdge = 0; // 0 = none, 1 = left, 2 = right
     int x = 120;
     int y = 120;
     int width = 340;
-    int height = 320;
-    BYTE opacity = 242; // ~95%
+    int height = 300;
+    BYTE opacity = 242;
 };
 
 struct NoteWindowState {
@@ -138,9 +151,20 @@ struct NoteWindowState {
     WNDPROC origEditProc = nullptr;
     std::unique_ptr<Gdiplus::Image> loadedImage;
     std::wstring loadedImageName;
+
+    // Focus Timer state
+    int timerTotalSec = 0;
+    int timerRemSec = 0;
+    bool timerRunning = false;
+    bool timerFinished = false;
+    bool glowBright = false;
+
+    // Edge-Docking Peek state
+    bool peekExpanded = false;
+    bool trackingMouse = false;
+    bool suppressMoveSnap = false;
 };
 
-// Globals
 static HINSTANCE g_hInst = nullptr;
 static HWND g_trayHwnd = nullptr;
 static NOTIFYICONDATAW g_nid = {};
@@ -152,7 +176,6 @@ static std::wstring g_notesFile;
 static std::vector<std::unique_ptr<NoteItem>> g_notes;
 static std::map<std::wstring, std::unique_ptr<NoteWindowState>> g_windows;
 
-// Forward declarations
 static void SaveAllNotes();
 static void UpdateTrayTooltip();
 static HWND OpenNoteWindow(NoteItem* note, bool activate = true);
@@ -160,8 +183,9 @@ static void DestroyNoteWindow(const std::wstring& id);
 static void ShowNoteContextMenu(NoteWindowState* st, POINT screenPt);
 static void ApplyNoteVisuals(NoteWindowState* st);
 static void LayoutNoteChildren(NoteWindowState* st);
+static void PositionDockedWindow(NoteWindowState* st, bool expanded);
 
-// MARK: - String & Path Utilities
+// MARK: - Utilities
 static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
     int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -190,25 +214,26 @@ static std::wstring GenerateID() {
 }
 
 static bool IsLightColor(COLORREF c) {
-    double r = GetRValue(c) / 255.0;
-    double g = GetGValue(c) / 255.0;
-    double b = GetBValue(c) / 255.0;
-    return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.55;
+    return (0.2126 * GetRValue(c) + 0.7152 * GetGValue(c) + 0.0722 * GetBValue(c)) > 140.0;
+}
+
+static COLORREF EffectiveTextColor(const NoteItem* note) {
+    if (!note) return RGB(0x24, 0x24, 0x24);
+    bool bgLight = IsLightColor(note->bgColor);
+    bool fgLight = IsLightColor(note->fgColor);
+    if (!bgLight && !fgLight) return RGB(0xF5, 0xF6, 0xF8);
+    if (bgLight && fgLight) return RGB(0x24, 0x24, 0x24);
+    return note->fgColor;
 }
 
 static std::wstring NoteTitle(const NoteItem* note) {
     if (!note) return L"New Note";
-    std::wstring t = note->text;
-    size_t pos = t.find_first_of(L"\r\n");
-    std::wstring first = (pos == std::wstring::npos) ? t : t.substr(0, pos);
+    size_t pos = note->text.find_first_of(L"\r\n");
+    std::wstring first = (pos == std::wstring::npos) ? note->text : note->text.substr(0, pos);
     while (!first.empty() && (first.front() == L' ' || first.front() == L'\t')) first.erase(first.begin());
     while (!first.empty() && (first.back() == L' ' || first.back() == L'\t')) first.pop_back();
-    if (!first.empty()) {
-        if (first.size() > 36) first = first.substr(0, 36) + L"…";
-        return first;
-    }
-    if (!note->imageFile.empty()) return L"Photo Note";
-    return L"New Note";
+    if (!first.empty()) return first.size() > 36 ? first.substr(0, 36) + L"…" : first;
+    return note->imageFile.empty() ? L"New Note" : L"Photo Note";
 }
 
 static std::string ColorToHex(COLORREF c) {
@@ -248,7 +273,6 @@ static std::string JsonEscape(const std::string& s) {
     return out;
 }
 
-// Minimal JSON helpers for local notes.json persistence
 static std::string ExtractJsonString(const std::string& obj, const std::string& key, const std::string& def = "") {
     std::string pat = "\"" + key + "\":\"";
     size_t pos = obj.find(pat);
@@ -263,11 +287,8 @@ static std::string ExtractJsonString(const std::string& obj, const std::string& 
             else if (n == 'r') out.push_back('\r');
             else if (n == 't') out.push_back('\t');
             else out.push_back(n);
-        } else if (c == '"') {
-            break;
-        } else {
-            out.push_back(c);
-        }
+        } else if (c == '"') break;
+        else out.push_back(c);
     }
     return out;
 }
@@ -276,8 +297,7 @@ static int ExtractJsonInt(const std::string& obj, const std::string& key, int de
     std::string pat = "\"" + key + "\":";
     size_t pos = obj.find(pat);
     if (pos == std::string::npos) return def;
-    pos += pat.size();
-    return atoi(obj.c_str() + pos);
+    return atoi(obj.c_str() + pos + pat.size());
 }
 
 static bool ExtractJsonBool(const std::string& obj, const std::string& key, bool def) {
@@ -320,13 +340,9 @@ static void SaveNotesToPath(const std::wstring& path) {
            << "\"isFrozen\":" << (n.isFrozen ? "true" : "false") << ","
            << "\"isCollapsed\":" << (n.isCollapsed ? "true" : "false") << ","
            << "\"isVisible\":" << (n.isVisible ? "true" : "false") << ","
-           << "\"x\":" << n.x << ","
-           << "\"y\":" << n.y << ","
-           << "\"width\":" << n.width << ","
-           << "\"height\":" << n.height
-           << "}";
-        if (i + 1 < g_notes.size()) os << ",";
-        os << "\n";
+           << "\"dockedEdge\":" << n.dockedEdge << ","
+           << "\"x\":" << n.x << ",\"y\":" << n.y << ",\"width\":" << n.width << ",\"height\":" << n.height
+           << "}" << (i + 1 < g_notes.size() ? "," : "") << "\n";
     }
     os << "]\n";
 
@@ -339,18 +355,13 @@ static void SaveNotesToPath(const std::wstring& path) {
     }
 }
 
-static void SaveAllNotes() {
-    SaveNotesToPath(g_notesFile);
-}
+static void SaveAllNotes() { SaveNotesToPath(g_notesFile); }
 
 static void LoadAllNotes() {
     HANDLE hFile = CreateFileW(g_notesFile.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return;
     DWORD sz = GetFileSize(hFile, nullptr);
-    if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 16 * 1024 * 1024) {
-        CloseHandle(hFile);
-        return;
-    }
+    if (sz == INVALID_FILE_SIZE || sz == 0 || sz > 16 * 1024 * 1024) { CloseHandle(hFile); return; }
     std::string content(sz, '\0');
     DWORD read = 0;
     ReadFile(hFile, content.data(), sz, &read, nullptr);
@@ -387,20 +398,19 @@ static void LoadAllNotes() {
         item->isFrozen = ExtractJsonBool(obj, "isFrozen", false);
         item->isCollapsed = ExtractJsonBool(obj, "isCollapsed", false);
         item->isVisible = ExtractJsonBool(obj, "isVisible", true);
+        item->dockedEdge = std::clamp(ExtractJsonInt(obj, "dockedEdge", 0), 0, 2);
         item->x = ExtractJsonInt(obj, "x", 120);
         item->y = ExtractJsonInt(obj, "y", 120);
-        item->width = std::clamp(ExtractJsonInt(obj, "width", 340), 240, 1400);
-        item->height = std::clamp(ExtractJsonInt(obj, "height", 320), 180, 1200);
+        item->width = std::clamp(ExtractJsonInt(obj, "width", 340), 150, 1400);
+        item->height = std::clamp(ExtractJsonInt(obj, "height", 300), 84, 1200);
         g_notes.push_back(std::move(item));
     }
 }
 
-// MARK: - Launch at Login (HKCU Run Registry)
+// MARK: - Launch at Login
 static bool IsLaunchAtLoginEnabled() {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) != ERROR_SUCCESS) return false;
     DWORD type = 0, cb = 0;
     bool exists = (RegQueryValueExW(hKey, L"Floats", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS);
     RegCloseKey(hKey);
@@ -409,9 +419,7 @@ static bool IsLaunchAtLoginEnabled() {
 
 static void SetLaunchAtLogin(bool enable) {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_WRITE, &hKey) != ERROR_SUCCESS) {
-        return;
-    }
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_WRITE, &hKey) != ERROR_SUCCESS) return;
     if (enable) {
         wchar_t exePath[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -423,7 +431,6 @@ static void SetLaunchAtLogin(bool enable) {
     RegCloseKey(hKey);
 }
 
-// MARK: - Custom Golden Tray Icon
 static HICON CreateFloatsIcon() {
     const int sz = 32;
     Gdiplus::Bitmap bmp(sz, sz, PixelFormat32bppARGB);
@@ -455,7 +462,58 @@ static HICON CreateFloatsIcon() {
     return hIcon;
 }
 
-// MARK: - Image Import & PNG Export (GDI+)
+// MARK: - Focus Timer Helpers
+static void StartFocusTimer(NoteWindowState* st, int seconds) {
+    if (!st || !st->hwnd || seconds <= 0) return;
+    KillTimer(st->hwnd, kFocusTimerID);
+    KillTimer(st->hwnd, kGlowPulseTimerID);
+    st->timerTotalSec = seconds;
+    st->timerRemSec = seconds;
+    st->timerRunning = true;
+    st->timerFinished = false;
+    st->glowBright = false;
+    SetTimer(st->hwnd, kFocusTimerID, 1000, nullptr);
+    InvalidateRect(st->hwnd, nullptr, FALSE);
+}
+
+static void StopFocusTimer(NoteWindowState* st) {
+    if (!st || !st->hwnd) return;
+    KillTimer(st->hwnd, kFocusTimerID);
+    KillTimer(st->hwnd, kGlowPulseTimerID);
+    st->timerTotalSec = 0;
+    st->timerRemSec = 0;
+    st->timerRunning = false;
+    st->timerFinished = false;
+    st->glowBright = false;
+    InvalidateRect(st->hwnd, nullptr, FALSE);
+}
+
+// MARK: - Edge-Docking Peek Helpers
+static void PositionDockedWindow(NoteWindowState* st, bool expanded) {
+    if (!st || !st->note || !st->hwnd || st->note->dockedEdge == 0) return;
+    HMONITOR mon = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(mon, &mi);
+    RECT work = mi.rcWork;
+    RECT rc = {};
+    GetWindowRect(st->hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    const int peekW = 24;
+
+    int targetX = rc.left;
+    if (st->note->dockedEdge == 1) {
+        targetX = expanded ? (work.left + 8) : (work.left - w + peekW);
+    } else if (st->note->dockedEdge == 2) {
+        targetX = expanded ? (work.right - w - 8) : (work.right - peekW);
+    }
+    st->peekExpanded = expanded;
+    st->suppressMoveSnap = true;
+    SetWindowPos(st->hwnd, nullptr, targetX, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    st->suppressMoveSnap = false;
+}
+
+// MARK: - Image Import & Export
 static bool AttachImageFromPath(NoteWindowState* st, const std::wstring& srcPath) {
     if (!st || !st->note || st->note->isFrozen) return false;
     auto probe = std::make_unique<Gdiplus::Image>(srcPath.c_str());
@@ -463,23 +521,18 @@ static bool AttachImageFromPath(NoteWindowState* st, const std::wstring& srcPath
 
     std::wstring ext = L".png";
     size_t dot = srcPath.rfind(L'.');
-    if (dot != std::wstring::npos && dot + 1 < srcPath.size()) {
-        ext = srcPath.substr(dot);
-    }
+    if (dot != std::wstring::npos && dot + 1 < srcPath.size()) ext = srcPath.substr(dot);
     std::wstring newName = GenerateID() + ext;
     std::wstring destPath = g_imagesDir + L"\\" + newName;
     if (!CopyFileW(srcPath.c_str(), destPath.c_str(), FALSE)) return false;
 
-    if (!st->note->imageFile.empty()) {
-        std::wstring oldPath = g_imagesDir + L"\\" + st->note->imageFile;
-        DeleteFileW(oldPath.c_str());
-    }
+    if (!st->note->imageFile.empty()) DeleteFileW((g_imagesDir + L"\\" + st->note->imageFile).c_str());
     st->note->imageFile = newName;
     st->loadedImage = std::make_unique<Gdiplus::Image>(destPath.c_str());
     st->loadedImageName = newName;
     SaveAllNotes();
     LayoutNoteChildren(st);
-    InvalidateRect(st->hwnd, nullptr, TRUE);
+    InvalidateRect(st->hwnd, nullptr, FALSE);
     return true;
 }
 
@@ -494,9 +547,7 @@ static void PromptInsertImage(NoteWindowState* st) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrTitle = L"Insert Image into Note";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&ofn)) {
-        AttachImageFromPath(st, fileBuf);
-    }
+    if (GetOpenFileNameW(&ofn)) AttachImageFromPath(st, fileBuf);
 }
 
 static bool GetPngEncoderClsid(CLSID* pClsid) {
@@ -507,10 +558,7 @@ static bool GetPngEncoderClsid(CLSID* pClsid) {
     auto* pInfo = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
     Gdiplus::GetImageEncoders(num, size, pInfo);
     for (UINT i = 0; i < num; ++i) {
-        if (wcscmp(pInfo[i].MimeType, L"image/png") == 0) {
-            *pClsid = pInfo[i].Clsid;
-            return true;
-        }
+        if (wcscmp(pInfo[i].MimeType, L"image/png") == 0) { *pClsid = pInfo[i].Clsid; return true; }
     }
     return false;
 }
@@ -540,21 +588,15 @@ static void ExportNoteAsPNG(NoteWindowState* st) {
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
     COLORREF bg = st->note->bgColor;
-    COLORREF fg = st->note->fgColor;
+    COLORREF fg = EffectiveTextColor(st->note);
     g.Clear(Gdiplus::Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
 
     int topY = 18;
     if (st->loadedImage && st->loadedImage->GetLastStatus() == Gdiplus::Ok) {
-        int imgW = (int)st->loadedImage->GetWidth();
-        int imgH = (int)st->loadedImage->GetHeight();
-        int maxW = w - 32;
-        int maxH = std::max(100, h / 2);
-        double scale = std::min((double)maxW / std::max(imgW, 1), (double)maxH / std::max(imgH, 1));
-        scale = std::min(scale, 1.0);
-        int drawW = (int)(imgW * scale);
-        int drawH = (int)(imgH * scale);
-        int drawX = (w - drawW) / 2;
-        g.DrawImage(st->loadedImage.get(), drawX, topY, drawW, drawH);
+        int imgW = (int)st->loadedImage->GetWidth(), imgH = (int)st->loadedImage->GetHeight();
+        double scale = std::min(1.0, std::min((double)(w - 32) / std::max(imgW, 1), (double)std::max(100, h / 2) / std::max(imgH, 1)));
+        int drawW = (int)(imgW * scale), drawH = (int)(imgH * scale);
+        g.DrawImage(st->loadedImage.get(), (w - drawW) / 2, topY, drawW, drawH);
         topY += drawH + 14;
     }
 
@@ -565,9 +607,7 @@ static void ExportNoteAsPNG(NoteWindowState* st) {
     g.DrawString(st->note->text.c_str(), -1, &font, layoutRect, nullptr, &textBrush);
 
     CLSID pngClsid = {};
-    if (GetPngEncoderClsid(&pngClsid)) {
-        bmp.Save(fileBuf, &pngClsid, nullptr);
-    }
+    if (GetPngEncoderClsid(&pngClsid)) bmp.Save(fileBuf, &pngClsid, nullptr);
 }
 
 static void ExportNoteAsTXT(NoteWindowState* st) {
@@ -609,9 +649,8 @@ static NoteItem* CreateNewNote(const NoteItem* cloneFrom = nullptr) {
         item->width = cloneFrom->width;
         item->height = cloneFrom->height;
         if (!cloneFrom->imageFile.empty()) {
-            std::wstring src = g_imagesDir + L"\\" + cloneFrom->imageFile;
             std::wstring newName = GenerateID() + L".png";
-            if (CopyFileW(src.c_str(), (g_imagesDir + L"\\" + newName).c_str(), FALSE)) {
+            if (CopyFileW((g_imagesDir + L"\\" + cloneFrom->imageFile).c_str(), (g_imagesDir + L"\\" + newName).c_str(), FALSE)) {
                 item->imageFile = newName;
             }
         }
@@ -631,10 +670,7 @@ static NoteItem* CreateNewNote(const NoteItem* cloneFrom = nullptr) {
 static void DeleteNoteByID(const std::wstring& id) {
     auto it = std::find_if(g_notes.begin(), g_notes.end(), [&](const auto& n) { return n->id == id; });
     if (it == g_notes.end() || (*it)->isFrozen) return;
-    if (!(*it)->imageFile.empty()) {
-        std::wstring imgPath = g_imagesDir + L"\\" + (*it)->imageFile;
-        DeleteFileW(imgPath.c_str());
-    }
+    if (!(*it)->imageFile.empty()) DeleteFileW((g_imagesDir + L"\\" + (*it)->imageFile).c_str());
     DestroyNoteWindow(id);
     g_notes.erase(it);
     SaveAllNotes();
@@ -648,19 +684,18 @@ static void ToggleCollapse(NoteWindowState* st) {
     GetWindowRect(st->hwnd, &rc);
     int w = rc.right - rc.left;
     if (st->note->isCollapsed) {
-        st->note->height = std::max((int)(rc.bottom - rc.top), 180);
+        st->note->height = std::max((int)(rc.bottom - rc.top), 84);
         SetWindowPos(st->hwnd, nullptr, rc.left, rc.top, w, kCollapsedHeight, SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
-        SetWindowPos(st->hwnd, nullptr, rc.left, rc.top, w, std::max(st->note->height, 220), SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(st->hwnd, nullptr, rc.left, rc.top, w, std::max(st->note->height, 84), SWP_NOZORDER | SWP_NOACTIVATE);
     }
     LayoutNoteChildren(st);
-    InvalidateRect(st->hwnd, nullptr, TRUE);
+    InvalidateRect(st->hwnd, nullptr, FALSE);
     SaveAllNotes();
 }
 
 static void ApplyNoteVisuals(NoteWindowState* st) {
     if (!st || !st->note || !st->hwnd) return;
-
     if (st->bgBrush) DeleteObject(st->bgBrush);
     st->bgBrush = CreateSolidBrush(st->note->bgColor);
 
@@ -668,22 +703,18 @@ static void ApplyNoteVisuals(NoteWindowState* st) {
     HDC hdc = GetDC(st->hwnd);
     int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
     ReleaseDC(st->hwnd, hdc);
-    int fontHeight = -MulDiv(st->note->fontSize, dpiY, 72);
-    st->font = CreateFontW(fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    st->font = CreateFontW(-MulDiv(st->note->fontSize, dpiY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, st->note->fontName.c_str());
     if (st->editHwnd) {
         SendMessageW(st->editHwnd, WM_SETFONT, (WPARAM)st->font, TRUE);
         SendMessageW(st->editHwnd, EM_SETREADONLY, st->note->isFrozen ? TRUE : FALSE, 0);
     }
-
-    SetWindowPos(st->hwnd, st->note->isPinned ? HWND_TOPMOST : HWND_NOTOPMOST,
-                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(st->hwnd, st->note->isPinned ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetLayeredWindowAttributes(st->hwnd, 0, st->note->opacity, LWA_ALPHA);
 
     if (!st->note->imageFile.empty() && st->loadedImageName != st->note->imageFile) {
-        std::wstring p = g_imagesDir + L"\\" + st->note->imageFile;
-        auto img = std::make_unique<Gdiplus::Image>(p.c_str());
+        auto img = std::make_unique<Gdiplus::Image>((g_imagesDir + L"\\" + st->note->imageFile).c_str());
         if (img && img->GetLastStatus() == Gdiplus::Ok) {
             st->loadedImage = std::move(img);
             st->loadedImageName = st->note->imageFile;
@@ -692,32 +723,25 @@ static void ApplyNoteVisuals(NoteWindowState* st) {
         st->loadedImage.reset();
         st->loadedImageName.clear();
     }
-
     LayoutNoteChildren(st);
-    InvalidateRect(st->hwnd, nullptr, TRUE);
+    InvalidateRect(st->hwnd, nullptr, FALSE);
 }
 
 static void LayoutNoteChildren(NoteWindowState* st) {
     if (!st || !st->note || !st->editHwnd) return;
-    if (st->note->isCollapsed) {
-        ShowWindow(st->editHwnd, SW_HIDE);
-        return;
-    }
+    if (st->note->isCollapsed) { ShowWindow(st->editHwnd, SW_HIDE); return; }
     ShowWindow(st->editHwnd, SW_SHOW);
     RECT rc = {};
     GetClientRect(st->hwnd, &rc);
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
     int topY = kTitleBarHeight + 4;
     if (st->loadedImage && st->loadedImage->GetLastStatus() == Gdiplus::Ok) {
-        int imgAreaH = std::clamp((h - kTitleBarHeight) / 2, 80, 220);
-        topY += imgAreaH + 8;
+        topY += std::clamp((h - kTitleBarHeight) / 2, 48, 220) + 8;
     }
-    MoveWindow(st->editHwnd, 12, topY, std::max(w - 24, 40), std::max(h - topY - 12, 40), TRUE);
+    MoveWindow(st->editHwnd, 10, topY, std::max(w - 20, 40), std::max(h - topY - 10, 28), TRUE);
 }
 
-// MARK: - Right-Click Context Menu (Complete Actions)
+// MARK: - Complete Right-Click Context Menu
 static void ShowNoteContextMenu(NoteWindowState* st, POINT screenPt) {
     if (!st || !st->note) return;
     HMENU menu = CreatePopupMenu();
@@ -726,41 +750,50 @@ static void ShowNoteContextMenu(NoteWindowState* st, POINT screenPt) {
         AppendMenuW(menu, MF_STRING, IDM_NOTE_FREEZE, L"Unfreeze Note");
     } else {
         AppendMenuW(menu, MF_STRING, IDM_NOTE_INSERT_IMAGE, L"Insert Image…");
-        if (!st->note->imageFile.empty()) {
-            AppendMenuW(menu, MF_STRING, IDM_NOTE_REMOVE_IMAGE, L"Remove Photo");
-        }
+        if (!st->note->imageFile.empty()) AppendMenuW(menu, MF_STRING, IDM_NOTE_REMOVE_IMAGE, L"Remove Photo");
         AppendMenuW(menu, MF_STRING, IDM_NOTE_CHECKLIST, L"Insert Checklist Item (☐)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+        // Focus Timer Submenu
+        HMENU timerMenu = CreatePopupMenu();
+        AppendMenuW(timerMenu, MF_STRING, IDM_NOTE_TIMER_5, L"5 Minutes");
+        AppendMenuW(timerMenu, MF_STRING, IDM_NOTE_TIMER_15, L"15 Minutes");
+        AppendMenuW(timerMenu, MF_STRING, IDM_NOTE_TIMER_25, L"25 Minutes (Pomodoro)");
+        AppendMenuW(timerMenu, MF_STRING, IDM_NOTE_TIMER_45, L"45 Minutes");
+        if (st->timerRunning || st->timerFinished) {
+            AppendMenuW(timerMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(timerMenu, MF_STRING, IDM_NOTE_TIMER_STOP, L"Stop / Dismiss Timer");
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)timerMenu, L"Focus Timer");
+
+        // Edge Peek Dock Submenu
+        HMENU dockMenu = CreatePopupMenu();
+        AppendMenuW(dockMenu, MF_STRING | (st->note->dockedEdge == 1 ? MF_CHECKED : 0), IDM_NOTE_DOCK_LEFT, L"Dock to Left Edge");
+        AppendMenuW(dockMenu, MF_STRING | (st->note->dockedEdge == 2 ? MF_CHECKED : 0), IDM_NOTE_DOCK_RIGHT, L"Dock to Right Edge");
+        if (st->note->dockedEdge != 0) {
+            AppendMenuW(dockMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(dockMenu, MF_STRING, IDM_NOTE_UNDOCK, L"Undock Note");
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)dockMenu, L"Edge Peek Dock");
 
         // Style & Paper Submenu
         HMENU styleMenu = CreatePopupMenu();
         HMENU paperMenu = CreatePopupMenu();
-        for (int i = 0; i < (int)(sizeof(kPaperPresets) / sizeof(kPaperPresets[0])); ++i) {
-            UINT flags = MF_STRING | (st->note->bgColor == kPaperPresets[i].rgb ? MF_CHECKED : 0);
-            AppendMenuW(paperMenu, flags, IDM_PAPER_BASE + i, kPaperPresets[i].name);
-        }
+        for (int i = 0; i < 7; ++i) AppendMenuW(paperMenu, MF_STRING | (st->note->bgColor == kPaperPresets[i].rgb ? MF_CHECKED : 0), IDM_PAPER_BASE + i, kPaperPresets[i].name);
         AppendMenuW(styleMenu, MF_POPUP, (UINT_PTR)paperMenu, L"Paper Color");
 
         HMENU inkMenu = CreatePopupMenu();
-        for (int i = 0; i < (int)(sizeof(kInkPresets) / sizeof(kInkPresets[0])); ++i) {
-            UINT flags = MF_STRING | (st->note->fgColor == kInkPresets[i].rgb ? MF_CHECKED : 0);
-            AppendMenuW(inkMenu, flags, IDM_INK_BASE + i, kInkPresets[i].name);
-        }
+        for (int i = 0; i < 7; ++i) AppendMenuW(inkMenu, MF_STRING | (st->note->fgColor == kInkPresets[i].rgb ? MF_CHECKED : 0), IDM_INK_BASE + i, kInkPresets[i].name);
         AppendMenuW(styleMenu, MF_POPUP, (UINT_PTR)inkMenu, L"Text Color");
 
         HMENU fontMenu = CreatePopupMenu();
-        for (int i = 0; i < (int)(sizeof(kFontPresets) / sizeof(kFontPresets[0])); ++i) {
-            UINT flags = MF_STRING | (st->note->fontName == kFontPresets[i] ? MF_CHECKED : 0);
-            AppendMenuW(fontMenu, flags, IDM_FONT_BASE + i, kFontPresets[i]);
-        }
+        for (int i = 0; i < 5; ++i) AppendMenuW(fontMenu, MF_STRING | (st->note->fontName == kFontPresets[i] ? MF_CHECKED : 0), IDM_FONT_BASE + i, kFontPresets[i]);
         AppendMenuW(styleMenu, MF_POPUP, (UINT_PTR)fontMenu, L"Font");
 
         HMENU sizeMenu = CreatePopupMenu();
-        for (int i = 0; i < (int)(sizeof(kSizePresets) / sizeof(kSizePresets[0])); ++i) {
-            wchar_t lbl[32];
-            swprintf(lbl, 32, L"%d pt", kSizePresets[i]);
-            UINT flags = MF_STRING | (st->note->fontSize == kSizePresets[i] ? MF_CHECKED : 0);
-            AppendMenuW(sizeMenu, flags, IDM_SIZE_BASE + i, lbl);
+        for (int i = 0; i < 7; ++i) {
+            wchar_t lbl[16]; swprintf(lbl, 16, L"%d pt", kSizePresets[i]);
+            AppendMenuW(sizeMenu, MF_STRING | (st->note->fontSize == kSizePresets[i] ? MF_CHECKED : 0), IDM_SIZE_BASE + i, lbl);
         }
         AppendMenuW(styleMenu, MF_POPUP, (UINT_PTR)sizeMenu, L"Font Size");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)styleMenu, L"Style & Paper");
@@ -783,69 +816,53 @@ static void ShowNoteContextMenu(NoteWindowState* st, POINT screenPt) {
     SetForegroundWindow(st->hwnd);
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, st->hwnd, nullptr);
     DestroyMenu(menu);
-
     if (cmd == 0) return;
 
-    if (cmd == IDM_NOTE_INSERT_IMAGE) {
-        PromptInsertImage(st);
-    } else if (cmd == IDM_NOTE_REMOVE_IMAGE) {
+    if (cmd == IDM_NOTE_INSERT_IMAGE) PromptInsertImage(st);
+    else if (cmd == IDM_NOTE_REMOVE_IMAGE) {
         if (!st->note->imageFile.empty()) {
             DeleteFileW((g_imagesDir + L"\\" + st->note->imageFile).c_str());
             st->note->imageFile.clear();
-            ApplyNoteVisuals(st);
-            SaveAllNotes();
+            ApplyNoteVisuals(st); SaveAllNotes();
         }
-    } else if (cmd == IDM_NOTE_CHECKLIST) {
-        SendMessageW(st->editHwnd, EM_REPLACESEL, TRUE, (LPARAM)L"☐ ");
-    } else if (cmd == IDM_NOTE_PIN) {
-        st->note->isPinned = !st->note->isPinned;
-        ApplyNoteVisuals(st);
+    } else if (cmd == IDM_NOTE_CHECKLIST) SendMessageW(st->editHwnd, EM_REPLACESEL, TRUE, (LPARAM)L"☐ ");
+    else if (cmd == IDM_NOTE_TIMER_5) StartFocusTimer(st, 300);
+    else if (cmd == IDM_NOTE_TIMER_15) StartFocusTimer(st, 900);
+    else if (cmd == IDM_NOTE_TIMER_25) StartFocusTimer(st, 1500);
+    else if (cmd == IDM_NOTE_TIMER_45) StartFocusTimer(st, 2700);
+    else if (cmd == IDM_NOTE_TIMER_STOP) StopFocusTimer(st);
+    else if (cmd == IDM_NOTE_DOCK_LEFT) { st->note->dockedEdge = 1; PositionDockedWindow(st, false); SaveAllNotes(); }
+    else if (cmd == IDM_NOTE_DOCK_RIGHT) { st->note->dockedEdge = 2; PositionDockedWindow(st, false); SaveAllNotes(); }
+    else if (cmd == IDM_NOTE_UNDOCK) {
+        st->note->dockedEdge = 0; st->peekExpanded = false;
+        HMONITOR mon = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof(mi) }; GetMonitorInfoW(mon, &mi);
+        RECT rc = {}; GetWindowRect(st->hwnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        int nx = std::clamp((int)rc.left, (int)mi.rcWork.left + 24, std::max((int)mi.rcWork.left + 24, (int)mi.rcWork.right - w - 24));
+        st->suppressMoveSnap = true;
+        SetWindowPos(st->hwnd, nullptr, nx, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        st->suppressMoveSnap = false;
         SaveAllNotes();
-    } else if (cmd == IDM_NOTE_COLLAPSE) {
-        ToggleCollapse(st);
-    } else if (cmd == IDM_NOTE_FREEZE) {
-        st->note->isFrozen = !st->note->isFrozen;
-        ApplyNoteVisuals(st);
-        SaveAllNotes();
-    } else if (cmd == IDM_NOTE_DUPLICATE) {
-        CreateNewNote(st->note);
-    } else if (cmd == IDM_NOTE_EXPORT_PNG) {
-        ExportNoteAsPNG(st);
-    } else if (cmd == IDM_NOTE_EXPORT_TXT) {
-        ExportNoteAsTXT(st);
-    } else if (cmd == IDM_NOTE_HIDE) {
-        st->note->isVisible = false;
-        ShowWindow(st->hwnd, SW_HIDE);
-        SaveAllNotes();
-        UpdateTrayTooltip();
-    } else if (cmd == IDM_NOTE_DELETE) {
-        DeleteNoteByID(st->note->id);
-    } else if (cmd >= IDM_PAPER_BASE && cmd < IDM_PAPER_BASE + 7) {
+    } else if (cmd == IDM_NOTE_PIN) { st->note->isPinned = !st->note->isPinned; ApplyNoteVisuals(st); SaveAllNotes(); }
+    else if (cmd == IDM_NOTE_COLLAPSE) ToggleCollapse(st);
+    else if (cmd == IDM_NOTE_FREEZE) { st->note->isFrozen = !st->note->isFrozen; ApplyNoteVisuals(st); SaveAllNotes(); }
+    else if (cmd == IDM_NOTE_DUPLICATE) CreateNewNote(st->note);
+    else if (cmd == IDM_NOTE_EXPORT_PNG) ExportNoteAsPNG(st);
+    else if (cmd == IDM_NOTE_EXPORT_TXT) ExportNoteAsTXT(st);
+    else if (cmd == IDM_NOTE_HIDE) { st->note->isVisible = false; ShowWindow(st->hwnd, SW_HIDE); SaveAllNotes(); UpdateTrayTooltip(); }
+    else if (cmd == IDM_NOTE_DELETE) DeleteNoteByID(st->note->id);
+    else if (cmd >= IDM_PAPER_BASE && cmd < IDM_PAPER_BASE + 7) {
         int idx = (int)(cmd - IDM_PAPER_BASE);
         st->note->bgColor = kPaperPresets[idx].rgb;
-        if (idx == 6 && st->note->fgColor == RGB(0x24, 0x24, 0x24)) {
-            st->note->fgColor = RGB(0xF5, 0xF6, 0xF8);
-        } else if (idx != 6 && st->note->fgColor == RGB(0xF5, 0xF6, 0xF8)) {
-            st->note->fgColor = RGB(0x24, 0x24, 0x24);
-        }
-        ApplyNoteVisuals(st);
-        SaveAllNotes();
-    } else if (cmd >= IDM_INK_BASE && cmd < IDM_INK_BASE + 7) {
-        st->note->fgColor = kInkPresets[cmd - IDM_INK_BASE].rgb;
-        ApplyNoteVisuals(st);
-        SaveAllNotes();
-    } else if (cmd >= IDM_FONT_BASE && cmd < IDM_FONT_BASE + 5) {
-        st->note->fontName = kFontPresets[cmd - IDM_FONT_BASE];
-        ApplyNoteVisuals(st);
-        SaveAllNotes();
-    } else if (cmd >= IDM_SIZE_BASE && cmd < IDM_SIZE_BASE + 7) {
-        st->note->fontSize = kSizePresets[cmd - IDM_SIZE_BASE];
-        ApplyNoteVisuals(st);
-        SaveAllNotes();
-    }
+        if (idx == 6 && !IsLightColor(st->note->fgColor)) st->note->fgColor = RGB(0xF5, 0xF6, 0xF8);
+        else if (idx != 6 && IsLightColor(st->note->fgColor)) st->note->fgColor = RGB(0x24, 0x24, 0x24);
+        ApplyNoteVisuals(st); SaveAllNotes();
+    } else if (cmd >= IDM_INK_BASE && cmd < IDM_INK_BASE + 7) { st->note->fgColor = kInkPresets[cmd - IDM_INK_BASE].rgb; ApplyNoteVisuals(st); SaveAllNotes(); }
+    else if (cmd >= IDM_FONT_BASE && cmd < IDM_FONT_BASE + 5) { st->note->fontName = kFontPresets[cmd - IDM_FONT_BASE]; ApplyNoteVisuals(st); SaveAllNotes(); }
+    else if (cmd >= IDM_SIZE_BASE && cmd < IDM_SIZE_BASE + 7) { st->note->fontSize = kSizePresets[cmd - IDM_SIZE_BASE]; ApplyNoteVisuals(st); SaveAllNotes(); }
 }
 
-// Subclassed Edit Control Proc: right-click shows complete menu, click on ☐/☑ toggles checkbox
 static LRESULT CALLBACK NoteEditSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* st = reinterpret_cast<NoteWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -855,6 +872,11 @@ static LRESULT CALLBACK NoteEditSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         if (pt.x == -1 && pt.y == -1) GetCursorPos(&pt);
         ShowNoteContextMenu(st, pt);
         return 0;
+    }
+
+    if (msg == WM_MOUSEMOVE && st->note && st->note->dockedEdge != 0 && !st->peekExpanded) {
+        KillTimer(st->hwnd, kPeekRetractTimerID);
+        PositionDockedWindow(st, true);
     }
 
     if (msg == WM_LBUTTONUP && st->note && !st->note->isFrozen) {
@@ -869,30 +891,21 @@ static LRESULT CALLBACK NoteEditSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 std::wstring full(len + 1, L'\0');
                 GetWindowTextW(hwnd, full.data(), len + 1);
                 full.resize(len);
-                if (lineStart < (int)full.size()) {
-                    if (full[lineStart] == L'☐') {
-                        full[lineStart] = L'☑';
-                        SetWindowTextW(hwnd, full.c_str());
-                        SendMessageW(hwnd, EM_SETSEL, selStart, selStart);
-                        st->note->text = full;
-                        SaveAllNotes();
-                    } else if (full[lineStart] == L'☑') {
-                        full[lineStart] = L'☐';
-                        SetWindowTextW(hwnd, full.c_str());
-                        SendMessageW(hwnd, EM_SETSEL, selStart, selStart);
-                        st->note->text = full;
-                        SaveAllNotes();
-                    }
+                if (lineStart < (int)full.size() && (full[lineStart] == L'☐' || full[lineStart] == L'☑')) {
+                    full[lineStart] = (full[lineStart] == L'☐') ? L'☑' : L'☐';
+                    SetWindowTextW(hwnd, full.c_str());
+                    SendMessageW(hwnd, EM_SETSEL, selStart, selStart);
+                    st->note->text = full;
+                    SetTimer(st->hwnd, kSaveTimerID, 400, nullptr);
                 }
             }
         }
         return res;
     }
-
     return CallWindowProcW(st->origEditProc, hwnd, msg, wParam, lParam);
 }
 
-// MARK: - Note Window Procedure
+// MARK: - Double-Buffered Flicker-Free Note Window Proc
 static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* st = reinterpret_cast<NoteWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -902,52 +915,79 @@ static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_PAINT: {
             PAINTSTRUCT ps = {};
-            HDC hdc = BeginPaint(hwnd, &ps);
+            HDC screenDC = BeginPaint(hwnd, &ps);
             if (st && st->note) {
                 RECT rc = {};
                 GetClientRect(hwnd, &rc);
-                FillRect(hdc, &rc, st->bgBrush);
+                int w = std::max((int)(rc.right - rc.left), 1);
+                int h = std::max((int)(rc.bottom - rc.top), 1);
 
-                // Subtle hairline border
-                bool light = IsLightColor(st->note->bgColor);
-                HPEN pen = CreatePen(PS_SOLID, 1, light ? RGB(205, 198, 180) : RGB(68, 72, 82));
-                HGDIOBJ oldPen = SelectObject(hdc, pen);
-                HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                Rectangle(hdc, 0, 0, rc.right, rc.bottom);
-                SelectObject(hdc, oldBrush);
-                SelectObject(hdc, oldPen);
-                DeleteObject(pen);
+                // Double-buffered offscreen paint for zero flicker
+                HDC memDC = CreateCompatibleDC(screenDC);
+                HBITMAP memBmp = CreateCompatibleBitmap(screenDC, w, h);
+                HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
 
-                // Minimal macOS-inspired traffic light dots (close / collapse) on top-left
-                Gdiplus::Graphics g(hdc);
+                FillRect(memDC, &rc, st->bgBrush);
+                Gdiplus::Graphics g(memDC);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+                // Subtle hairline border (or pulsing golden-coral glow when timer hits 00:00)
+                if (st->timerFinished) {
+                    Gdiplus::Pen glowPen(
+                        st->glowBright ? Gdiplus::Color(255, 249, 115, 22) : Gdiplus::Color(160, 251, 191, 36),
+                        st->glowBright ? 4.0f : 2.0f
+                    );
+                    g.DrawRectangle(&glowPen, 1.5f, 1.5f, (float)w - 3.0f, (float)h - 3.0f);
+                } else {
+                    bool light = IsLightColor(st->note->bgColor);
+                    Gdiplus::Pen borderPen(light ? Gdiplus::Color(45, 0, 0, 0) : Gdiplus::Color(45, 255, 255, 255), 1.0f);
+                    g.DrawRectangle(&borderPen, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f);
+                }
+
+                // Hairline Focus Timer progress bar along top edge
+                if (st->timerRunning || st->timerFinished) {
+                    double frac = st->timerFinished ? 1.0 : (st->timerTotalSec > 0 ? (double)st->timerRemSec / st->timerTotalSec : 0.0);
+                    int barW = (int)(w * std::clamp(frac, 0.0, 1.0));
+                    Gdiplus::SolidBrush barBrush(st->timerFinished ? Gdiplus::Color(255, 249, 115, 22) : Gdiplus::Color(255, 56, 189, 248));
+                    g.FillRectangle(&barBrush, 0, 0, barW, 3);
+                }
+
+                // Minimal macOS-inspired dots (hide / collapse)
                 Gdiplus::SolidBrush closeDot(Gdiplus::Color(235, 255, 95, 86));
                 Gdiplus::SolidBrush minDot(Gdiplus::Color(235, 255, 189, 46));
-                g.FillEllipse(&closeDot, 12, 10, 11, 11);
-                g.FillEllipse(&minDot, 29, 10, 11, 11);
+                g.FillEllipse(&closeDot, 10, 10, 10, 10);
+                g.FillEllipse(&minDot, 26, 10, 10, 10);
 
-                // Show title in top bar only when collapsed
-                if (st->note->isCollapsed) {
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, st->note->fgColor);
-                    RECT titleRc = { 50, 6, rc.right - 12, kTitleBarHeight };
-                    std::wstring title = NoteTitle(st->note);
-                    DrawTextW(hdc, title.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                } else if (st->loadedImage && st->loadedImage->GetLastStatus() == Gdiplus::Ok) {
-                    int w = rc.right - rc.left;
-                    int h = rc.bottom - rc.top;
-                    int maxW = w - 24;
-                    int maxH = std::clamp((h - kTitleBarHeight) / 2, 80, 220);
-                    int imgW = (int)st->loadedImage->GetWidth();
-                    int imgH = (int)st->loadedImage->GetHeight();
-                    double scale = std::min((double)maxW / std::max(imgW, 1), (double)maxH / std::max(imgH, 1));
-                    scale = std::min(scale, 1.0);
-                    int drawW = (int)(imgW * scale);
-                    int drawH = (int)(imgH * scale);
-                    int drawX = (w - drawW) / 2;
-                    int drawY = kTitleBarHeight + 4 + (maxH - drawH) / 2;
-                    g.DrawImage(st->loadedImage.get(), drawX, drawY, drawW, drawH);
+                // Countdown / Time's Up pill on top-right ONLY while timer is active
+                if (st->timerRunning || st->timerFinished) {
+                    wchar_t tbuf[32];
+                    if (st->timerFinished) wcscpy(tbuf, L"Time's Up");
+                    else swprintf(tbuf, 32, L"%02d:%02d", st->timerRemSec / 60, st->timerRemSec % 60);
+                    SetBkMode(memDC, TRANSPARENT);
+                    SetTextColor(memDC, st->timerFinished ? RGB(249, 115, 22) : EffectiveTextColor(st->note));
+                    RECT trc = { w - 82, 5, w - 10, kTitleBarHeight };
+                    DrawTextW(memDC, tbuf, -1, &trc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
+
+                if (st->note->isCollapsed) {
+                    SetBkMode(memDC, TRANSPARENT);
+                    SetTextColor(memDC, EffectiveTextColor(st->note));
+                    RECT titleRc = { 46, 5, w - (st->timerRunning || st->timerFinished ? 86 : 12), kTitleBarHeight };
+                    std::wstring title = NoteTitle(st->note);
+                    DrawTextW(memDC, title.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                } else if (st->loadedImage && st->loadedImage->GetLastStatus() == Gdiplus::Ok) {
+                    int maxW = w - 20;
+                    int maxH = std::clamp((h - kTitleBarHeight) / 2, 48, 220);
+                    int imgW = (int)st->loadedImage->GetWidth(), imgH = (int)st->loadedImage->GetHeight();
+                    double scale = std::min(1.0, std::min((double)maxW / std::max(imgW, 1), (double)maxH / std::max(imgH, 1)));
+                    int drawW = (int)(imgW * scale), drawH = (int)(imgH * scale);
+                    g.DrawImage(st->loadedImage.get(), (w - drawW) / 2, kTitleBarHeight + 4 + (maxH - drawH) / 2, drawW, drawH);
+                }
+
+                BitBlt(screenDC, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+                SelectObject(memDC, oldBmp);
+                DeleteObject(memBmp);
+                DeleteDC(memDC);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -957,11 +997,34 @@ static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_CTLCOLORSTATIC: {
             if (st && st->note) {
                 HDC hdc = (HDC)wParam;
-                SetTextColor(hdc, st->note->fgColor);
+                SetTextColor(hdc, EffectiveTextColor(st->note));
                 SetBkColor(hdc, st->note->bgColor);
                 return (LRESULT)st->bgBrush;
             }
             break;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (st && st->note && st->note->dockedEdge != 0) {
+                if (!st->trackingMouse) {
+                    TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                    TrackMouseEvent(&tme);
+                    st->trackingMouse = true;
+                }
+                KillTimer(hwnd, kPeekRetractTimerID);
+                if (!st->peekExpanded) PositionDockedWindow(st, true);
+            }
+            break;
+        }
+
+        case WM_MOUSELEAVE: {
+            if (st) {
+                st->trackingMouse = false;
+                if (st->note && st->note->dockedEdge != 0 && st->peekExpanded) {
+                    SetTimer(hwnd, kPeekRetractTimerID, 380, nullptr);
+                }
+            }
+            return 0;
         }
 
         case WM_NCHITTEST: {
@@ -971,54 +1034,38 @@ static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             RECT rc = {};
             GetClientRect(hwnd, &rc);
 
-            // Clickable close/collapse dots in top-left
-            if (pt.y <= kTitleBarHeight && pt.x >= 8 && pt.x <= 46) {
-                return HTCLIENT;
-            }
+            if (pt.y <= kTitleBarHeight && pt.x >= 6 && pt.x <= 42) return HTCLIENT;
+            if (st->timerFinished && pt.y <= kTitleBarHeight && pt.x >= rc.right - 84) return HTCLIENT;
 
             if (!st->note->isFrozen && !st->note->isCollapsed) {
-                const int border = 7;
-                bool left = pt.x < border;
-                bool right = pt.x >= rc.right - border;
-                bool top = pt.y < border;
-                bool bottom = pt.y >= rc.bottom - border;
-                if (top && left) return HTTOPLEFT;
-                if (top && right) return HTTOPRIGHT;
-                if (bottom && left) return HTBOTTOMLEFT;
-                if (bottom && right) return HTBOTTOMRIGHT;
-                if (left) return HTLEFT;
-                if (right) return HTRIGHT;
-                if (top) return HTTOP;
-                if (bottom) return HTBOTTOM;
+                const int b = 7;
+                bool l = pt.x < b, r = pt.x >= rc.right - b, t = pt.y < b, bm = pt.y >= rc.bottom - b;
+                if (t && l) return HTTOPLEFT; if (t && r) return HTTOPRIGHT;
+                if (bm && l) return HTBOTTOMLEFT; if (bm && r) return HTBOTTOMRIGHT;
+                if (l) return HTLEFT; if (r) return HTRIGHT; if (t) return HTTOP; if (bm) return HTBOTTOM;
             }
-
-            if (pt.y <= kTitleBarHeight) {
-                return st->note->isFrozen ? HTCLIENT : HTCAPTION;
-            }
+            if (pt.y <= kTitleBarHeight) return st->note->isFrozen ? HTCLIENT : HTCAPTION;
             return HTCLIENT;
         }
 
         case WM_NCLBUTTONDBLCLK: {
-            if (st && wParam == HTCAPTION) {
-                ToggleCollapse(st);
-                return 0;
-            }
+            if (st && wParam == HTCAPTION) { ToggleCollapse(st); return 0; }
             break;
         }
 
         case WM_LBUTTONUP: {
             if (st && st->note) {
                 POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                if (pt.y <= kTitleBarHeight && pt.x >= 10 && pt.x <= 25) {
-                    // Red dot: hide note to background
-                    st->note->isVisible = false;
-                    ShowWindow(hwnd, SW_HIDE);
-                    SaveAllNotes();
-                    UpdateTrayTooltip();
+                RECT rc = {}; GetClientRect(hwnd, &rc);
+                if (st->timerFinished && pt.y <= kTitleBarHeight && pt.x >= rc.right - 84) {
+                    StopFocusTimer(st);
                     return 0;
                 }
-                if (pt.y <= kTitleBarHeight && pt.x >= 27 && pt.x <= 42) {
-                    // Yellow dot: collapse/expand
+                if (pt.y <= kTitleBarHeight && pt.x >= 8 && pt.x <= 22) {
+                    st->note->isVisible = false; ShowWindow(hwnd, SW_HIDE); SaveAllNotes(); UpdateTrayTooltip();
+                    return 0;
+                }
+                if (pt.y <= kTitleBarHeight && pt.x >= 24 && pt.x <= 38) {
                     ToggleCollapse(st);
                     return 0;
                 }
@@ -1040,9 +1087,7 @@ static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (st && st->note && !st->note->isFrozen) {
                 HDROP hDrop = (HDROP)wParam;
                 wchar_t path[MAX_PATH] = {};
-                if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0) {
-                    AttachImageFromPath(st, path);
-                }
+                if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0) AttachImageFromPath(st, path);
                 DragFinish(hDrop);
                 return 0;
             }
@@ -1062,9 +1107,53 @@ static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
 
         case WM_TIMER: {
+            if (!st) break;
             if (wParam == kSaveTimerID) {
                 KillTimer(hwnd, kSaveTimerID);
                 SaveAllNotes();
+                return 0;
+            }
+            if (wParam == kFocusTimerID && st->timerRunning) {
+                if (st->timerRemSec > 1) {
+                    st->timerRemSec -= 1;
+                } else {
+                    st->timerRemSec = 0;
+                    st->timerRunning = false;
+                    st->timerFinished = true;
+                    st->glowBright = true;
+                    KillTimer(hwnd, kFocusTimerID);
+                    MessageBeep(MB_ICONASTERISK);
+                    SetTimer(hwnd, kGlowPulseTimerID, 650, nullptr);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kGlowPulseTimerID && st->timerFinished) {
+                st->glowBright = !st->glowBright;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kEdgeSnapTimerID && st->note && !st->note->isFrozen) {
+                KillTimer(hwnd, kEdgeSnapTimerID);
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi = { sizeof(mi) }; GetMonitorInfoW(mon, &mi);
+                RECT rc = {}; GetWindowRect(hwnd, &rc);
+                if (st->note->dockedEdge == 0) {
+                    if (rc.left <= mi.rcWork.left + 18) { st->note->dockedEdge = 1; PositionDockedWindow(st, false); SaveAllNotes(); }
+                    else if (rc.right >= mi.rcWork.right - 18) { st->note->dockedEdge = 2; PositionDockedWindow(st, false); SaveAllNotes(); }
+                } else if ((st->note->dockedEdge == 1 && rc.left > mi.rcWork.left + 48) ||
+                           (st->note->dockedEdge == 2 && rc.right < mi.rcWork.right - 48)) {
+                    st->note->dockedEdge = 0; st->peekExpanded = false; SaveAllNotes();
+                }
+                return 0;
+            }
+            if (wParam == kPeekRetractTimerID) {
+                KillTimer(hwnd, kPeekRetractTimerID);
+                POINT cur = {}; GetCursorPos(&cur);
+                RECT rc = {}; GetWindowRect(hwnd, &rc);
+                if (!PtInRect(&rc, cur) && st->note && st->note->dockedEdge != 0) {
+                    PositionDockedWindow(st, false);
+                }
                 return 0;
             }
             break;
@@ -1072,31 +1161,23 @@ static LRESULT CALLBACK NoteWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_SIZE:
         case WM_MOVE: {
-            if (st && st->note && IsWindowVisible(hwnd)) {
-                RECT rc = {};
-                GetWindowRect(hwnd, &rc);
-                st->note->x = rc.left;
-                st->note->y = rc.top;
+            if (st && st->note && IsWindowVisible(hwnd) && !st->suppressMoveSnap) {
+                RECT rc = {}; GetWindowRect(hwnd, &rc);
+                st->note->x = rc.left; st->note->y = rc.top;
                 st->note->width = rc.right - rc.left;
-                if (!st->note->isCollapsed) {
-                    st->note->height = rc.bottom - rc.top;
-                }
+                if (!st->note->isCollapsed) st->note->height = rc.bottom - rc.top;
                 LayoutNoteChildren(st);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 SetTimer(hwnd, kSaveTimerID, 400, nullptr);
+                if (msg == WM_MOVE) SetTimer(hwnd, kEdgeSnapTimerID, 280, nullptr);
             }
             break;
         }
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            if (st && st->note && st->note->isCollapsed) {
-                mmi->ptMinTrackSize.x = 220;
-                mmi->ptMinTrackSize.y = kCollapsedHeight;
-            } else {
-                mmi->ptMinTrackSize.x = 260;
-                mmi->ptMinTrackSize.y = 190;
-            }
+            mmi->ptMinTrackSize.x = 150;
+            mmi->ptMinTrackSize.y = (st && st->note && st->note->isCollapsed) ? kCollapsedHeight : 84;
             return 0;
         }
     }
@@ -1116,37 +1197,29 @@ static HWND OpenNoteWindow(NoteItem* note, bool activate) {
 
     auto st = std::make_unique<NoteWindowState>();
     st->note = note;
-
     int h = note->isCollapsed ? kCollapsedHeight : note->height;
     DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_LAYERED | (note->isPinned ? WS_EX_TOPMOST : 0);
-    HWND hwnd = CreateWindowExW(
-        exStyle, kNoteClass, L"Floats",
-        WS_POPUP | WS_CLIPCHILDREN,
-        note->x, note->y, note->width, h,
-        nullptr, nullptr, g_hInst, nullptr
-    );
+    HWND hwnd = CreateWindowExW(exStyle, kNoteClass, L"Floats", WS_POPUP | WS_CLIPCHILDREN,
+                                note->x, note->y, note->width, h, nullptr, nullptr, g_hInst, nullptr);
     if (!hwnd) return nullptr;
 
     st->hwnd = hwnd;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st.get()));
-
-    // Native Windows 11 rounded corners + shadow
     DWORD cornerPref = DWMWCP_ROUND;
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
     DragAcceptFiles(hwnd, TRUE);
 
-    st->editHwnd = CreateWindowExW(
-        0, L"EDIT", note->text.c_str(),
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-        12, kTitleBarHeight + 4, note->width - 24, std::max(h - kTitleBarHeight - 16, 40),
-        hwnd, (HMENU)(UINT_PTR)kEditControlID, g_hInst, nullptr
-    );
+    st->editHwnd = CreateWindowExW(0, L"EDIT", note->text.c_str(),
+                                   WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                   10, kTitleBarHeight + 4, std::max(note->width - 20, 40), std::max(h - kTitleBarHeight - 14, 28),
+                                   hwnd, (HMENU)(UINT_PTR)kEditControlID, g_hInst, nullptr);
     SetWindowLongPtrW(st->editHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st.get()));
     st->origEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(st->editHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(NoteEditSubProc)));
 
     ApplyNoteVisuals(st.get());
     note->isVisible = true;
     ShowWindow(hwnd, activate ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (note->dockedEdge != 0) PositionDockedWindow(st.get(), false);
     if (activate) SetForegroundWindow(hwnd);
 
     g_windows[note->id] = std::move(st);
@@ -1165,7 +1238,6 @@ static void DestroyNoteWindow(const std::wstring& id) {
     g_windows.erase(it);
 }
 
-// MARK: - System Tray Host & Menu
 static int OpenWindowCount() {
     int count = 0;
     for (const auto& kv : g_windows) {
@@ -1177,14 +1249,14 @@ static int OpenWindowCount() {
 static void UpdateTrayTooltip() {
     if (!g_trayHwnd) return;
     int open = OpenWindowCount();
-    swprintf(g_nid.szTip, sizeof(g_nid.szTip) / sizeof(wchar_t), L"Floats 2.1 — %d open window%s", open, open == 1 ? L"" : L"s");
+    swprintf(g_nid.szTip, sizeof(g_nid.szTip) / sizeof(wchar_t), L"Floats 2.2 — %d open window%s", open, open == 1 ? L"" : L"s");
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
 static void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     wchar_t header[64];
-    swprintf(header, 64, L"Floats 2.1 (%d open)", OpenWindowCount());
+    swprintf(header, 64, L"Floats 2.2 (%d open)", OpenWindowCount());
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_NEW_NOTE, L"New Note (Ctrl+Shift+N)");
@@ -1210,61 +1282,39 @@ static void ShowTrayMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Quit Floats");
 
-    POINT pt = {};
-    GetCursorPos(&pt);
+    POINT pt = {}; GetCursorPos(&pt);
     SetForegroundWindow(g_trayHwnd);
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_trayHwnd, nullptr);
     DestroyMenu(menu);
 
-    if (cmd == IDM_NEW_NOTE) {
-        CreateNewNote();
-    } else if (cmd == IDM_SHOW_ALL) {
-        for (auto& n : g_notes) OpenNoteWindow(n.get(), false);
-        SaveAllNotes();
-    } else if (cmd == IDM_HIDE_ALL) {
+    if (cmd == IDM_NEW_NOTE) CreateNewNote();
+    else if (cmd == IDM_SHOW_ALL) { for (auto& n : g_notes) OpenNoteWindow(n.get(), false); SaveAllNotes(); }
+    else if (cmd == IDM_HIDE_ALL) {
         for (auto& n : g_notes) {
             n->isVisible = false;
             auto it = g_windows.find(n->id);
             if (it != g_windows.end() && it->second) ShowWindow(it->second->hwnd, SW_HIDE);
         }
-        SaveAllNotes();
-        UpdateTrayTooltip();
-    } else if (cmd == IDM_LAUNCH_LOGIN) {
-        SetLaunchAtLogin(!IsLaunchAtLoginEnabled());
-    } else if (cmd == IDM_EXPORT_BACKUP) {
+        SaveAllNotes(); UpdateTrayTooltip();
+    } else if (cmd == IDM_LAUNCH_LOGIN) SetLaunchAtLogin(!IsLaunchAtLoginEnabled());
+    else if (cmd == IDM_EXPORT_BACKUP) {
         wchar_t fileBuf[MAX_PATH] = L"Floats-Backup.json";
         OPENFILENAMEW ofn = {};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = g_trayHwnd;
-        ofn.lpstrFilter = L"JSON Backup (*.json)\0*.json\0";
-        ofn.lpstrDefExt = L"json";
-        ofn.lpstrFile = fileBuf;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrTitle = L"Export JSON Backup";
+        ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_trayHwnd;
+        ofn.lpstrFilter = L"JSON Backup (*.json)\0*.json\0"; ofn.lpstrDefExt = L"json";
+        ofn.lpstrFile = fileBuf; ofn.nMaxFile = MAX_PATH; ofn.lpstrTitle = L"Export JSON Backup";
         ofn.Flags = OFN_OVERWRITEPROMPT;
         if (GetSaveFileNameW(&ofn)) SaveNotesToPath(fileBuf);
-    } else if (cmd == IDM_OPEN_FOLDER) {
-        ShellExecuteW(nullptr, L"open", g_dataDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    } else if (cmd == IDM_QUIT) {
-        SaveAllNotes();
-        PostQuitMessage(0);
-    } else if (cmd >= IDM_TRAY_NOTE_BASE && cmd < IDM_TRAY_NOTE_BASE + g_notes.size()) {
-        OpenNoteWindow(g_notes[cmd - IDM_TRAY_NOTE_BASE].get(), true);
-        SaveAllNotes();
+    } else if (cmd == IDM_OPEN_FOLDER) ShellExecuteW(nullptr, L"open", g_dataDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else if (cmd == IDM_QUIT) { SaveAllNotes(); PostQuitMessage(0); }
+    else if (cmd >= IDM_TRAY_NOTE_BASE && cmd < IDM_TRAY_NOTE_BASE + g_notes.size()) {
+        OpenNoteWindow(g_notes[cmd - IDM_TRAY_NOTE_BASE].get(), true); SaveAllNotes();
     }
 }
 
 static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_TRAYICON) {
-        if (lParam == WM_RBUTTONUP || lParam == WM_LBUTTONUP) {
-            ShowTrayMenu();
-        }
-        return 0;
-    }
-    if (msg == WM_HOTKEY && wParam == kHotKeyNewNote) {
-        CreateNewNote();
-        return 0;
-    }
+    if (msg == WM_TRAYICON && (lParam == WM_RBUTTONUP || lParam == WM_LBUTTONUP)) { ShowTrayMenu(); return 0; }
+    if (msg == WM_HOTKEY && wParam == kHotKeyNewNote) { CreateNewNote(); return 0; }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -1275,47 +1325,30 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     Gdiplus::GdiplusStartupInput gdiInput;
     Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiInput, nullptr);
-
     InitStoragePaths();
     g_appIcon = CreateFloatsIcon();
 
     WNDCLASSEXW noteWc = {};
-    noteWc.cbSize = sizeof(noteWc);
-    noteWc.lpfnWndProc = NoteWndProc;
-    noteWc.hInstance = hInstance;
-    noteWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    noteWc.lpszClassName = kNoteClass;
-    noteWc.hIcon = g_appIcon;
+    noteWc.cbSize = sizeof(noteWc); noteWc.lpfnWndProc = NoteWndProc;
+    noteWc.hInstance = hInstance; noteWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    noteWc.lpszClassName = kNoteClass; noteWc.hIcon = g_appIcon;
     RegisterClassExW(&noteWc);
 
     WNDCLASSEXW trayWc = {};
-    trayWc.cbSize = sizeof(trayWc);
-    trayWc.lpfnWndProc = TrayWndProc;
-    trayWc.hInstance = hInstance;
-    trayWc.lpszClassName = kTrayClass;
+    trayWc.cbSize = sizeof(trayWc); trayWc.lpfnWndProc = TrayWndProc;
+    trayWc.hInstance = hInstance; trayWc.lpszClassName = kTrayClass;
     RegisterClassExW(&trayWc);
 
     g_trayHwnd = CreateWindowExW(0, kTrayClass, kAppName, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
-
-    g_nid.cbSize = sizeof(g_nid);
-    g_nid.hWnd = g_trayHwnd;
-    g_nid.uID = 1;
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = g_appIcon;
-    wcscpy(g_nid.szTip, L"Floats 2.1");
+    g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = g_trayHwnd; g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; g_nid.uCallbackMessage = WM_TRAYICON;
+    g_nid.hIcon = g_appIcon; wcscpy(g_nid.szTip, L"Floats 2.2");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
-
     RegisterHotKey(g_trayHwnd, kHotKeyNewNote, MOD_CONTROL | MOD_SHIFT, 'N');
 
     LoadAllNotes();
-    if (g_notes.empty()) {
-        CreateNewNote();
-    } else {
-        for (auto& n : g_notes) {
-            if (n->isVisible) OpenNoteWindow(n.get(), false);
-        }
-    }
+    if (g_notes.empty()) CreateNewNote();
+    else for (auto& n : g_notes) if (n->isVisible) OpenNoteWindow(n.get(), false);
     UpdateTrayTooltip();
 
     MSG msg = {};

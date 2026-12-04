@@ -12,14 +12,12 @@ func activateFloatsApp() {
     }
 }
 
-// MARK: - Lightweight Carbon Global Hotkey Manager (No Accessibility permission required)
 @MainActor
 final class GlobalHotKeyManager {
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandlerRef: EventHandlerRef?
     private var onNewNote: (() -> Void)?
     private var onOpenManager: (() -> Void)?
-
     private static weak var sharedInstance: GlobalHotKeyManager?
 
     func register(onNewNote: @escaping () -> Void, onOpenManager: @escaping () -> Void) {
@@ -56,37 +54,25 @@ final class GlobalHotKeyManager {
                 }
                 return noErr
             },
-            1,
-            &eventSpec,
-            nil,
-            &eventHandlerRef
+            1, &eventSpec, nil, &eventHandlerRef
         )
         guard status == noErr else { return }
 
-        let sig: OSType = 0x464C5453 // 'FLTS'
+        let sig: OSType = 0x464C5453
         let modifiers = UInt32(cmdKey | shiftKey)
 
-        // Cmd+Shift+N (kVK_ANSI_N = 45)
         var ref1: EventHotKeyRef?
-        let id1 = EventHotKeyID(signature: sig, id: 1)
-        if RegisterEventHotKey(UInt32(kVK_ANSI_N), modifiers, id1, GetApplicationEventTarget(), 0, &ref1) == noErr,
-           let ref1 {
+        if RegisterEventHotKey(UInt32(kVK_ANSI_N), modifiers, EventHotKeyID(signature: sig, id: 1), GetApplicationEventTarget(), 0, &ref1) == noErr, let ref1 {
             hotKeyRefs.append(ref1)
         }
-
-        // Cmd+Shift+F (kVK_ANSI_F = 3)
         var ref2: EventHotKeyRef?
-        let id2 = EventHotKeyID(signature: sig, id: 2)
-        if RegisterEventHotKey(UInt32(kVK_ANSI_F), modifiers, id2, GetApplicationEventTarget(), 0, &ref2) == noErr,
-           let ref2 {
+        if RegisterEventHotKey(UInt32(kVK_ANSI_F), modifiers, EventHotKeyID(signature: sig, id: 2), GetApplicationEventTarget(), 0, &ref2) == noErr, let ref2 {
             hotKeyRefs.append(ref2)
         }
     }
 
     func unregister() {
-        for ref in hotKeyRefs {
-            UnregisterEventHotKey(ref)
-        }
+        for ref in hotKeyRefs { UnregisterEventHotKey(ref) }
         hotKeyRefs.removeAll()
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
@@ -101,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     @Published private(set) var activeNoteID: UUID?
     @Published private(set) var openNoteWindowCount: Int = 0
     @Published private(set) var openWindowIDs: Set<UUID> = []
+
     private var noteWindows: [UUID: NSWindow] = [:]
     private var settingsWindow: NSWindow?
     private var managerWindow: NSWindow?
@@ -109,6 +96,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     private var storeObserver: AnyCancellable?
     private let hotKeyManager = GlobalHotKeyManager()
     private var isAnimatingCollapse = Set<UUID>()
+    private var isAnimatingDock = Set<UUID>()
+    private var peekExpandedIDs = Set<UUID>()
+    private var peekRetractTimers: [UUID: DispatchWorkItem] = [:]
+    private var dragSnapTimers: [UUID: DispatchWorkItem] = [:]
+    private var framePersistTimers: [UUID: DispatchWorkItem] = [:]
+    private var lastAppliedPinState: [UUID: Bool] = [:]
+    private var lastHotkeysEnabled: Bool?
+    private var lastKeepOnTopDefault: Bool?
+    private var lastAllSpacesDefault: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         preferencesObserver = NotificationCenter.default.addObserver(
@@ -117,8 +113,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshNoteWindowPreferences()
-                self?.syncGlobalHotKeys()
+                guard let self else { return }
+                let d = UserDefaults.standard
+                let hotkeys = (d.object(forKey: "Floats.globalHotkeysEnabled") as? Bool) ?? true
+                let keepOnTop = (d.object(forKey: "Floats.keepNotesOnTop") as? Bool) ?? true
+                let allSpaces = (d.object(forKey: "Floats.showNotesOnAllSpaces") as? Bool) ?? true
+                if self.lastHotkeysEnabled != hotkeys {
+                    self.lastHotkeysEnabled = hotkeys
+                    self.syncGlobalHotKeys()
+                }
+                if self.lastKeepOnTopDefault != keepOnTop || self.lastAllSpacesDefault != allSpaces {
+                    self.lastKeepOnTopDefault = keepOnTop
+                    self.lastAllSpacesDefault = allSpaces
+                    self.refreshAllWindowLevelsAndSpaces()
+                }
             }
         }
 
@@ -132,8 +140,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             Task { @MainActor in self?.settingsWindow?.title = "Floats — \(pane.title)" }
         }
 
-        storeObserver = store.$notes.sink { [weak self] _ in
-            Task { @MainActor in self?.refreshNoteWindowPreferences() }
+        // Lightweight observer: only touches AppKit window properties when pin state or title actually changes
+        storeObserver = store.$notes.sink { [weak self] notes in
+            Task { @MainActor in
+                guard let self else { return }
+                for note in notes {
+                    guard let win = self.noteWindows[note.id] else { continue }
+                    let newTitle = note.title
+                    if win.title != newTitle { win.title = newTitle }
+                    if self.lastAppliedPinState[note.id] != note.isPinned {
+                        self.lastAppliedPinState[note.id] = note.isPinned
+                        win.level = note.isPinned ? .floating : .normal
+                    }
+                }
+            }
         }
 
         syncGlobalHotKeys()
@@ -171,8 +191,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
 
     private func updateOpenWindowCount() {
         let visibleIDs = Set(noteWindows.compactMap { $0.value.isVisible ? $0.key : nil })
-        openWindowIDs = visibleIDs
-        openNoteWindowCount = visibleIDs.count
+        if openWindowIDs != visibleIDs {
+            openWindowIDs = visibleIDs
+            openNoteWindowCount = visibleIDs.count
+        }
     }
 
     func selectNote(_ id: UUID) {
@@ -185,9 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
 
     func hideNote(_ id: UUID) {
         store.flush()
-        if let window = noteWindows[id] {
-            window.orderOut(nil)
-        }
+        noteWindows[id]?.orderOut(nil)
         updateOpenWindowCount()
     }
 
@@ -195,7 +215,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         guard var note = store.note(id: id), !note.isFrozen else { return }
         note.isPinned.toggle()
         store.update(note)
-        refreshNoteWindowPreferences()
     }
 
     func toggleFreeze(for id: UUID) {
@@ -225,17 +244,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
 
     func windowWillClose(_ notification: Notification) {
         guard let closedWindow = notification.object as? NSWindow else { return }
-        if closedWindow === settingsWindow {
-            settingsWindow = nil
-            return
-        }
-        if closedWindow === managerWindow {
-            managerWindow = nil
-            return
-        }
+        if closedWindow === settingsWindow { settingsWindow = nil; return }
+        if closedWindow === managerWindow { managerWindow = nil; return }
         store.flush()
         guard let closedID = noteWindows.first(where: { $0.value === closedWindow })?.key else { return }
         noteWindows.removeValue(forKey: closedID)
+        lastAppliedPinState.removeValue(forKey: closedID)
         updateOpenWindowCount()
         if activeNoteID == closedID {
             activeNoteID = noteWindows.first(where: { $0.value.isVisible })?.key
@@ -249,29 +263,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         }
     }
 
-    func windowDidMove(_ notification: Notification) {
-        persistFrame(from: notification)
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        persistFrame(from: notification)
-    }
+    func windowDidMove(_ notification: Notification) { persistFrame(from: notification) }
+    func windowDidResize(_ notification: Notification) { persistFrame(from: notification) }
 
     private func persistFrame(from notification: Notification) {
         guard let win = notification.object as? NSWindow,
               let id = noteWindows.first(where: { $0.value === win })?.key,
               !isAnimatingCollapse.contains(id),
+              !isAnimatingDock.contains(id),
               let note = store.note(id: id) else { return }
-        if note.isCollapsed {
-            // Preserve the expanded height while still updating x/y/width if dragged while collapsed
-            var saved = note.windowFrame ?? NoteWindowFrame(rect: win.frame)
-            let topY = win.frame.maxY
-            saved.x = win.frame.origin.x
-            saved.width = win.frame.size.width
-            saved.y = topY - saved.height
-            store.updateWindowFrame(id: id, frame: saved)
+
+        // Debounce model writes during live drag/resize for 120Hz zero-stutter window resizing
+        let capturedFrame = win.frame
+        framePersistTimers[id]?.cancel()
+        let persistWork = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, let current = self.store.note(id: id) else { return }
+                if current.isCollapsed {
+                    var saved = current.windowFrame ?? NoteWindowFrame(rect: capturedFrame)
+                    saved.x = capturedFrame.origin.x
+                    saved.width = capturedFrame.size.width
+                    saved.y = capturedFrame.maxY - saved.height
+                    self.store.updateWindowFrame(id: id, frame: saved)
+                } else {
+                    self.store.updateWindowFrame(id: id, frame: NoteWindowFrame(rect: capturedFrame))
+                }
+            }
+        }
+        framePersistTimers[id] = persistWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: persistWork)
+
+        // Schedule edge-snap check after user finishes dragging
+        if notification.name == NSWindow.didMoveNotification && !note.isFrozen {
+            dragSnapTimers[id]?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in self?.evaluateEdgeDock(for: id) }
+            }
+            dragSnapTimers[id] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: work)
+        }
+    }
+
+    private func evaluateEdgeDock(for id: UUID) {
+        guard let win = noteWindows[id],
+              let note = store.note(id: id),
+              !note.isFrozen,
+              let screen = win.screen ?? NSScreen.main else { return }
+        let vis = screen.visibleFrame
+        let f = win.frame
+        let snapThreshold: CGFloat = 18
+
+        if let currentEdge = note.dockedEdge {
+            // If user dragged note away from the docked edge (> 48px inward), undock cleanly
+            let draggedAway = (currentEdge == .left && f.minX > vis.minX + 48)
+                || (currentEdge == .right && f.maxX < vis.maxX - 48)
+            if draggedAway {
+                undockNote(id: id)
+            }
+            return
+        }
+
+        if f.minX <= vis.minX + snapThreshold {
+            dockNote(id: id, edge: .left)
+        } else if f.maxX >= vis.maxX - snapThreshold {
+            dockNote(id: id, edge: .right)
+        }
+    }
+
+    func dockNote(id: UUID, edge: NoteDockEdge) {
+        guard let note = store.note(id: id), !note.isFrozen else { return }
+        store.setDockedEdge(id: id, edge: edge)
+        peekExpandedIDs.remove(id)
+        animateDockPosition(id: id, edge: edge, expanded: false)
+    }
+
+    func undockNote(id: UUID) {
+        guard let note = store.note(id: id), note.dockedEdge != nil else { return }
+        peekRetractTimers[id]?.cancel()
+        peekRetractTimers.removeValue(forKey: id)
+        peekExpandedIDs.remove(id)
+        store.setDockedEdge(id: id, edge: nil)
+        guard let win = noteWindows[id], let screen = win.screen ?? NSScreen.main else { return }
+        let vis = screen.visibleFrame
+        var f = win.frame
+        f.origin.x = min(max(f.origin.x, vis.minX + 24), vis.maxX - f.width - 24)
+        isAnimatingDock.insert(id)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            win.animator().setFrame(f, display: true)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            self?.isAnimatingDock.remove(id)
+        }
+    }
+
+    func handlePeekHover(id: UUID, hovering: Bool) {
+        guard let note = store.note(id: id), let edge = note.dockedEdge else { return }
+        peekRetractTimers[id]?.cancel()
+        peekRetractTimers.removeValue(forKey: id)
+
+        if hovering {
+            if !peekExpandedIDs.contains(id) {
+                peekExpandedIDs.insert(id)
+                animateDockPosition(id: id, edge: edge, expanded: true)
+            }
         } else {
-            store.updateWindowFrame(id: id, frame: NoteWindowFrame(rect: win.frame))
+            // Short grace delay before tucking back so moving across controls never feels twitchy
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self,
+                          let current = self.store.note(id: id),
+                          let currentEdge = current.dockedEdge else { return }
+                    self.peekExpandedIDs.remove(id)
+                    self.animateDockPosition(id: id, edge: currentEdge, expanded: false)
+                }
+            }
+            peekRetractTimers[id] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+        }
+    }
+
+    private func animateDockPosition(id: UUID, edge: NoteDockEdge, expanded: Bool) {
+        guard let win = noteWindows[id], let screen = win.screen ?? NSScreen.main else { return }
+        let vis = screen.visibleFrame
+        var target = win.frame
+        let peekWidth: CGFloat = 24
+        if edge == .left {
+            target.origin.x = expanded ? (vis.minX + 8) : (vis.minX - target.width + peekWidth)
+        } else {
+            target.origin.x = expanded ? (vis.maxX - target.width - 8) : (vis.maxX - peekWidth)
+        }
+        isAnimatingDock.insert(id)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            win.animator().setFrame(target, display: true)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            self?.isAnimatingDock.remove(id)
         }
     }
 
@@ -288,9 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
 
     func showAllNotes() {
         for note in store.notes { showNote(note.id) }
-        if activeNoteID == nil {
-            activeNoteID = store.notes.first?.id
-        }
+        if activeNoteID == nil { activeNoteID = store.notes.first?.id }
     }
 
     func hideAllNotes() {
@@ -300,32 +428,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         updateOpenWindowCount()
     }
 
-    func addPhotoToActiveNote() {
-        guard let note = activeNote, !note.isFrozen else { return }
-        activateFloatsApp()
-        let panel = NSOpenPanel()
-        panel.title = "Add Photos to Active Note"
-        panel.prompt = "Add Photos"
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        guard panel.runModal() == .OK else { return }
-        importImages(panel.urls, to: note.id)
-    }
-
-    func toggleActiveNotePin() {
-        guard var note = activeNote, !note.isFrozen else { return }
-        note.isPinned.toggle()
-        store.update(note)
-        refreshNoteWindowPreferences()
-    }
-
-    func toggleActiveNoteCollapse() {
-        guard let note = activeNote, !note.isFrozen else { return }
-        toggleCollapse(id: note.id)
-    }
-
     func toggleCollapse(id: UUID) {
         guard let note = store.note(id: id), !note.isFrozen else { return }
         let nextCollapsed = !note.isCollapsed
@@ -333,81 +435,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             isAnimatingCollapse.insert(id)
             let currentFrame = window.frame
             if nextCollapsed {
-                // Save full expanded frame before collapsing
                 store.updateWindowFrame(id: id, frame: NoteWindowFrame(rect: currentFrame))
                 store.setCollapsed(id: id, collapsed: true)
-                window.minSize = NSSize(width: 240, height: 38)
-                let collapsedHeight: CGFloat = 38
-                let targetFrame = NSRect(
-                    x: currentFrame.origin.x,
-                    y: currentFrame.maxY - collapsedHeight,
-                    width: currentFrame.width,
-                    height: collapsedHeight
-                )
-                window.setFrame(targetFrame, display: true, animate: true)
+                window.minSize = NSSize(width: 150, height: 36)
+                let targetFrame = NSRect(x: currentFrame.origin.x, y: currentFrame.maxY - 38, width: currentFrame.width, height: 38)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    window.animator().setFrame(targetFrame, display: true)
+                }
             } else {
                 store.setCollapsed(id: id, collapsed: false)
-                window.minSize = NSSize(width: 290, height: 230)
-                let expandedHeight = max(CGFloat(note.windowFrame?.height ?? 340), 230)
-                let targetFrame = NSRect(
-                    x: currentFrame.origin.x,
-                    y: currentFrame.maxY - expandedHeight,
-                    width: max(currentFrame.width, 290),
-                    height: expandedHeight
-                )
-                window.setFrame(targetFrame, display: true, animate: true)
+                window.minSize = NSSize(width: 150, height: 84)
+                let expandedHeight = max(CGFloat(note.windowFrame?.height ?? 340), 84)
+                let targetFrame = NSRect(x: currentFrame.origin.x, y: currentFrame.maxY - expandedHeight, width: max(currentFrame.width, 150), height: expandedHeight)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    window.animator().setFrame(targetFrame, display: true)
+                }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
                 self?.isAnimatingCollapse.remove(id)
             }
         } else {
             store.setCollapsed(id: id, collapsed: nextCollapsed)
         }
-    }
-
-    func toggleActiveNoteFreeze() {
-        guard var note = activeNote else { return }
-        note.isFrozen.toggle()
-        store.update(note)
-    }
-
-    func exportActiveNote() {
-        guard let note = activeNote else { return }
-        exportNoteWithFormatPicker(note, window: noteWindows[note.id], store: store)
-    }
-
-    func exportJSONBackup() {
-        exportJSONBackupPanel(store: store)
-    }
-
-    func importJSONBackup() {
-        importJSONBackupPanel(store: store) { [weak self] in
-            self?.showAllNotes()
-        }
-    }
-
-    var activeNote: FloatNote? {
-        if let activeNoteID, let note = store.note(id: activeNoteID) {
-            return note
-        }
-        if let keyWindow = NSApp.keyWindow,
-           let id = noteWindows.first(where: { $0.value === keyWindow })?.key,
-           let note = store.note(id: id) {
-            return note
-        }
-        if let visibleID = noteWindows.first(where: { $0.value.isVisible })?.key,
-           let note = store.note(id: visibleID) {
-            return note
-        }
-        return store.notes.first
-    }
-
-    func offScreenWindowCount() -> Int {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else { return 0 }
-        return noteWindows.values.filter { win in
-            win.isVisible && !screens.contains(where: { $0.visibleFrame.intersects(win.frame) })
-        }.count
     }
 
     func moveAllNotesOnScreen() {
@@ -421,6 +474,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
                 idx += 1
             }
         }
+    }
+
+    func exportJSONBackup() { exportJSONBackupPanel(store: store) }
+    func importJSONBackup() { importJSONBackupPanel(store: store) { [weak self] in self?.showAllNotes() } }
+
+    var activeNote: FloatNote? {
+        if let activeNoteID, let note = store.note(id: activeNoteID) { return note }
+        if let keyWindow = NSApp.keyWindow,
+           let id = noteWindows.first(where: { $0.value === keyWindow })?.key,
+           let note = store.note(id: id) { return note }
+        if let visibleID = noteWindows.first(where: { $0.value.isVisible })?.key,
+           let note = store.note(id: visibleID) { return note }
+        return store.notes.first
     }
 
     func showManagerWindow() {
@@ -438,7 +504,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         window.title = "Floats — Notes Manager"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
         window.minSize = NSSize(width: 780, height: 520)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -467,28 +532,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             settingsWindow.makeKeyAndOrderFront(nil)
             return
         }
-
         let rawPane = UserDefaults.standard.string(forKey: "Floats.settingsPane") ?? FloatsSettingsPane.appearance.rawValue
         let pane = FloatsSettingsPane(rawValue: rawPane) ?? .appearance
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 740, height: 520),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 545),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "Floats — \(pane.title)"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-        window.minSize = NSSize(width: 720, height: 490)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.minSize = NSSize(width: 680, height: 540)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(rootView: FloatsSettingsView(
-            store: store,
-            offScreenCount: { [weak self] in self?.offScreenWindowCount() ?? 0 },
-            fixOffScreenWindows: { [weak self] in self?.moveAllNotesOnScreen() },
-            exportBackup: { [weak self] in self?.exportJSONBackup() },
-            importBackup: { [weak self] in self?.importJSONBackup() }
+            bringNotesOnScreen: { [weak self] in self?.moveAllNotesOnScreen() }
         ))
         window.center()
         settingsWindow = window
@@ -511,41 +572,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         let defaultRect = initialNoteFrame(index: noteWindows.count)
         var startRect = note.windowFrame?.nsRect ?? defaultRect
         if note.isCollapsed {
-            startRect = NSRect(x: startRect.origin.x, y: startRect.maxY - 38, width: max(startRect.width, 240), height: 38)
+            startRect = NSRect(x: startRect.origin.x, y: startRect.maxY - 38, width: max(startRect.width, 150), height: 38)
         }
         if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(startRect) }) {
             startRect = defaultRect
         }
 
-        let window = NSWindow(contentRect: startRect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: startRect, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = note.title
         window.isMovableByWindowBackground = true
         applyNoteWindowPreferences(to: window, note: note)
-        window.minSize = note.isCollapsed ? NSSize(width: 240, height: 38) : NSSize(width: 290, height: 230)
+        window.minSize = note.isCollapsed ? NSSize(width: 150, height: 36) : NSSize(width: 150, height: 84)
         window.isReleasedWhenClosed = false
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.styleMask.insert(.fullSizeContentView)
         window.delegate = self
-        window.contentView = NSHostingView(rootView: FloatNoteView(
+        let hosting = NSHostingView(rootView: FloatNoteView(
             store: store,
             noteID: id,
             trashNote: { [weak self] in self?.moveNoteToTrash(id) },
             duplicateNote: { [weak self] in self?.duplicateNote(id) },
             toggleCollapse: { [weak self] in self?.toggleCollapse(id: id) },
+            dockNote: { [weak self] edge in self?.dockNote(id: id, edge: edge) },
+            undockNote: { [weak self] in self?.undockNote(id: id) },
+            onPeekHoverChanged: { [weak self] hovering in self?.handlePeekHover(id: id, hovering: hovering) },
             openManager: { [weak self] in self?.showManagerWindow() },
             exportNote: { [weak self] in
                 guard let self, let n = self.store.note(id: id) else { return }
                 exportNoteWithFormatPicker(n, window: self.noteWindows[id], store: self.store)
             }
         ))
+        hosting.wantsLayer = true
+        window.contentView = hosting
         noteWindows[id] = window
+        lastAppliedPinState[id] = note.isPinned
         window.makeKeyAndOrderFront(nil)
         activeNoteID = id
         updateOpenWindowCount()
+        if let edge = note.dockedEdge {
+            animateDockPosition(id: id, edge: edge, expanded: false)
+        }
         activateFloatsApp()
     }
 
@@ -561,11 +630,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         return NSRect(x: clampedX, y: clampedY, width: width, height: height)
     }
 
-    private func refreshNoteWindowPreferences() {
+    private func refreshAllWindowLevelsAndSpaces() {
         for (id, window) in noteWindows {
-            let note = store.note(id: id)
-            if let note { window.title = note.title }
-            applyNoteWindowPreferences(to: window, note: note)
+            applyNoteWindowPreferences(to: window, note: store.note(id: id))
         }
     }
 
@@ -575,13 +642,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         let allSpaces = (defaults.object(forKey: "Floats.showNotesOnAllSpaces") as? Bool) ?? true
 
         let isPinned = note?.isPinned ?? defaultKeepOnTop
-        window.level = isPinned ? .floating : .normal
+        let targetLevel: NSWindow.Level = isPinned ? .floating : .normal
+        if window.level != targetLevel { window.level = targetLevel }
         var behavior: NSWindow.CollectionBehavior = []
         if allSpaces {
             behavior.insert(.canJoinAllSpaces)
             behavior.insert(.fullScreenAuxiliary)
         }
-        window.collectionBehavior = behavior
+        if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
     }
 
     func duplicateNote(_ id: UUID) {
@@ -595,7 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             window.delegate = nil
             window.close()
         }
-        UserDefaults.standard.removeObject(forKey: "NSWindow Frame Floats.Note.\(id.uuidString)")
+        lastAppliedPinState.removeValue(forKey: id)
         store.moveToTrash(id: id)
         updateOpenWindowCount()
         if activeNoteID == id {
