@@ -46,10 +46,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile Floats.exe (Windows x64, -O3 LTO)
+      - name: Run WindowsCoreTests & Compile Floats.exe (Windows x64, -O3 LTO)
         shell: bash
         run: |
-          g++ -std=c++17 -O3 -flto -s -Wall -Wno-unused-parameter -municode -mwindows \
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror Tests/WindowsCoreTests.cpp -o win_core_tests.exe
+          ./win_core_tests.exe
+          g++ -std=c++17 -O3 -flto -s -Wall -Wextra -Wno-unused-parameter -municode -mwindows \
             -static -static-libgcc -static-libstdc++ \
             Windows/FloatsWin.cpp \
             -o Floats.exe \
